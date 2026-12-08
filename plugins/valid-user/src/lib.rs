@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      OnceCell,
+      RefCell,
+   },
    collections::{
       HashMap,
       HashSet,
@@ -26,6 +29,7 @@ use sunbird::plugin::{
       subscribe,
    },
    host::{
+      current_user,
       defer,
       sleep,
    },
@@ -97,8 +101,21 @@ struct Update {
 struct Waiting {
    guild:    Option<u64>,
    mentions: Vec<User>,
+   /// How many of `mentions` Discord sent.
+   given:    usize,
    unknown:  Vec<u64>,
    added:    bool,
+}
+
+// Resolve the account at most once per synchronous batch. It can change
+// across callbacks and awaits.
+#[derive(Default)]
+struct Account(OnceCell<Option<u64>>);
+
+impl Account {
+   fn id(&self) -> Option<u64> {
+      *self.0.get_or_init(current_user)
+   }
 }
 
 #[derive(Default)]
@@ -172,16 +189,35 @@ fn mentioned(message: &Value, out: &mut Vec<u64>) {
 
 /// Updates `message` once no lookup it waits on is running, and keeps it while
 /// mentions nobody looked up remain, since a click on one fetches its user.
-fn flush(channel: u64, message: u64, entry: &mut Waiting, pending: &HashMap<u64, bool>) -> bool {
+fn flush(
+   channel: u64,
+   message: u64,
+   entry: &mut Waiting,
+   pending: &HashMap<u64, bool>,
+   account: &Account,
+) -> bool {
    if entry.unknown.iter().any(|unknown| pending.contains_key(unknown)) {
       return true;
    }
-   if std::mem::take(&mut entry.added) {
+   if entry.added {
+      // The account can switch while a lookup runs, so the added mentions
+      // leave out whoever is signed in when the update goes out.
+      let Some(me) = account.id() else {
+         return true;
+      };
+      entry.added = false;
+      let mentions = entry
+         .mentions
+         .iter()
+         .enumerate()
+         .filter(|&(at, user)| at < entry.given || user.id.parse::<u64>() != Ok(me))
+         .map(|(_, user)| user.clone())
+         .collect();
       let update = Update {
-         id:         message,
+         id: message,
          channel_id: channel,
-         guild_id:   entry.guild,
-         mentions:   entry.mentions.clone(),
+         guild_id: entry.guild,
+         mentions,
       };
       if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
          write(Level::Warn, &format!("updating a message: {err:?}"));
@@ -195,10 +231,10 @@ fn id_of(value: &Value, key: &str) -> Option<u64> {
 }
 
 impl State {
-   fn learn(&mut self, value: Option<Value>) -> Option<User> {
+   fn learn(&mut self, value: Option<Value>, account: &Account) -> Option<User> {
       let user = User::from_json(value?)?;
       let id = user.id.parse().ok()?;
-      self.settle(id, Some(&user));
+      self.settle(id, Some(&user), account);
       if self.users.len() >= USERS_MAX {
          self.users.clear();
       }
@@ -208,7 +244,7 @@ impl State {
 
    /// Ends the lookup of `id`, and hands Discord an update for each message
    /// that gained a mention and has no lookup left running.
-   fn settle(&mut self, id: u64, user: Option<&User>) {
+   fn settle(&mut self, id: u64, user: Option<&User>, account: &Account) {
       self.pending.remove(&id);
       let pending = &self.pending;
       self.waiting.retain(|&(channel, message), entry| {
@@ -220,16 +256,16 @@ impl State {
             entry.mentions.push(user.clone());
             entry.added = true;
          }
-         flush(channel, message, entry, pending)
+         flush(channel, message, entry, pending, account)
       });
    }
 
-   fn miss(&mut self, id: u64) {
+   fn miss(&mut self, id: u64, account: &Account) {
       if self.misses.len() >= MISSES_MAX {
          self.misses.clear();
       }
       self.misses.insert(id);
-      self.settle(id, None);
+      self.settle(id, None, account);
    }
 
    /// Queues `id` for a lookup, false once too many are queued.
@@ -250,18 +286,26 @@ impl State {
    }
 
    /// Adds the known users `message` mentions. Returns the mentions it holds
-   /// now and the ids still unknown.
-   fn fill(&mut self, message: &Value) -> (Vec<User>, Vec<u64>) {
+   /// now, how many of them Discord sent, and the ids still unknown.
+   fn fill(&mut self, message: &Value, account: &Account) -> (Vec<User>, usize, Vec<u64>) {
       let mut mentions = items(message.get("mentions"))
          .into_iter()
-         .filter_map(|value| self.learn(Some(value)))
+         .filter_map(|value| self.learn(Some(value), account))
          .collect::<Vec<_>>();
       let given = mentions.len();
       let mut ids = Vec::new();
       mentioned(message, &mut ids);
+      if ids.is_empty() {
+         return (mentions, given, Vec::new());
+      }
+      let Some(me) = account.id() else {
+         return (mentions, given, Vec::new());
+      };
       let mut unknown = Vec::new();
       for id in ids {
-         if mentions.iter().any(|user| user.id.parse::<u64>() == Ok(id)) {
+         // Phoenix already knows the signed-in user. Adding them to mentions
+         // would turn a tag in an embed or forward into a native ping.
+         if me == id || mentions.iter().any(|user| user.id.parse::<u64>() == Ok(id)) {
             continue;
          }
          if let Some(user) = self.users.get(&id) {
@@ -273,24 +317,24 @@ impl State {
       if mentions.len() > given {
          message.set("mentions", &mentions.as_slice().to_json());
       }
-      (mentions, unknown)
+      (mentions, given, unknown)
    }
 
    /// Fills what is known now and waits on the rest, so the message updates
    /// once they arrive.
-   fn watch(&mut self, message: &Value) {
+   fn watch(&mut self, message: &Value, account: &Account) {
       let (Some(id), Some(channel)) = (id_of(message, "id"), id_of(message, "channel_id")) else {
          return;
       };
-      self.learn(message.get("author"));
+      self.learn(message.get("author"), account);
       // An update without content, like a pin, keeps what it waits for.
       if message.get("content").is_none() {
          return;
       }
       if let Some(quoted) = message.get("referenced_message") {
-         self.fill(&quoted);
+         self.fill(&quoted, account);
       }
-      let (mentions, unknown) = self.fill(message);
+      let (mentions, given, unknown) = self.fill(message, account);
       self.waiting.remove(&(channel, id));
       // Bot lists and logs mention many people, so their users wait for a
       // click to open one.
@@ -314,6 +358,7 @@ impl State {
       self.waiting.insert((channel, id), Waiting {
          guild: id_of(message, "guild_id"),
          mentions,
+         given,
          unknown,
          added: false,
       });
@@ -381,8 +426,9 @@ async fn fetch() {
          .filter(|_| status == 200)
          .and_then(|body| body.get("user"));
       STATE.with_borrow_mut(|state| {
-         if state.learn(user).is_none() {
-            state.miss(id);
+         let account = Account::default();
+         if state.learn(user, &account).is_none() {
+            state.miss(id, &account);
          }
       });
    }
@@ -393,7 +439,7 @@ struct ValidUser;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "yuax",
    tags: Hook,
 )]
@@ -439,7 +485,7 @@ impl Plugin for ValidUser {
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      STATE.with_borrow_mut(|state| state.watch(&payload.json()));
+      STATE.with_borrow_mut(|state| state.watch(&payload.json(), &Account::default()));
       rewrite_handler::Verdict::Keep
    }
 
@@ -476,18 +522,19 @@ impl Plugin for ValidUser {
       }
       if tag == Hook::Profile {
          let user = body.json()?.get("user");
-         STATE.with_borrow_mut(|state| state.learn(user));
+         STATE.with_borrow_mut(|state| state.learn(user, &Account::default()));
          return None;
       }
       let list = body.json()?.items();
       STATE.with_borrow_mut(|state| {
+         let account = Account::default();
          // Authors go first, since a message often mentions someone who wrote
          // further up the same page.
          for message in &list {
-            state.learn(message.get("author"));
+            state.learn(message.get("author"), &account);
          }
          for message in &list {
-            state.watch(message);
+            state.watch(message, &account);
          }
       });
       None
@@ -500,15 +547,16 @@ impl Plugin for ValidUser {
       let ids = STATE.with_borrow_mut(|state| std::mem::take(&mut state.batch));
       let rows = cached(&ids).await;
       let start = STATE.with_borrow_mut(|state| {
+         let account = Account::default();
          for text in rows {
-            state.learn(Value::parse(&text));
+            state.learn(Value::parse(&text), &account);
          }
          for id in ids {
             match state.pending.get(&id) {
                Some(true) => state.fetch.push_back(id),
                // Unasked ids give up without a miss, so a message that may ask
                // still can, and a click on the mention still fetches the user.
-               Some(false) => state.settle(id, None),
+               Some(false) => state.settle(id, None, &account),
                None => {},
             }
          }
