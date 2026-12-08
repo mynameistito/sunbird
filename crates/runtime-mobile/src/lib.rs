@@ -320,6 +320,7 @@ impl Platform for Mobile {
          | Tweak::SoundVolume(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
+         | Tweak::SpotifyFreeListenAlong
          | Tweak::UnlockStreamQuality
          | Tweak::WheelLineHeight
          | Tweak::NoAnimationMessageFade

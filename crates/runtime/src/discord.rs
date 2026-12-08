@@ -460,14 +460,15 @@ impl Sessions {
 
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Mutex::default);
 
-/// A request whose response `onResponse` hooks wait for.
+/// A request tracked for response hooks, rewriting, or logging.
 pub struct InFlight {
-   method: String,
-   path:   String,
-   hooks:  Vec<u64>,
-   at:     Instant,
+   method:  String,
+   path:    String,
+   hooks:   Vec<u64>,
+   rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
+   at:      Instant,
    /// Its id in the debug shell's network log.
-   logged: Option<u64>,
+   logged:  Option<u64>,
 }
 
 /// By the platform's id for the request.
@@ -562,10 +563,24 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
+         rewrite: None,
          at: Instant::now(),
          logged: None,
       }
    })
+}
+
+/// Watches a third-party response so the platform can rewrite its body.
+#[must_use]
+pub fn watch_url(method: &str, url: &str, rewrite: fn(Vec<u8>) -> Vec<u8>) -> InFlight {
+   InFlight {
+      method:  method.to_owned(),
+      path:    url.to_owned(),
+      hooks:   Vec::new(),
+      rewrite: Some(rewrite),
+      at:      Instant::now(),
+      logged:  None,
+   }
 }
 
 /// Logs one of Discord's own requests in the debug shell's network log.
@@ -589,11 +604,12 @@ pub fn watch_logged(
    };
    let mut in_flight = watched.unwrap_or_else(|| {
       InFlight {
-         method: method.to_owned(),
-         path:   path.to_owned(),
-         hooks:  Vec::new(),
-         at:     Instant::now(),
-         logged: None,
+         method:  method.to_owned(),
+         path:    path.to_owned(),
+         hooks:   Vec::new(),
+         rewrite: None,
+         at:      Instant::now(),
+         logged:  None,
       }
    });
    in_flight.logged = Some(id);
@@ -633,13 +649,17 @@ pub fn take_response(id: u64) -> Option<InFlight> {
    in_flight
 }
 
-/// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
-/// body to deliver, the originals when they take longer than 4 seconds. Blocks.
+/// Rewrites the response body if requested and runs any `onResponse` hooks.
+/// Returns the status and body to deliver, ignoring hooks that take over 4 seconds.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }
+   let body = match in_flight.rewrite {
+      Some(rewrite) => rewrite(body),
+      None => body,
+   };
    if in_flight.hooks.is_empty() {
       return (status, body);
    }
