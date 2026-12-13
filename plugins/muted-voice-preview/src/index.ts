@@ -108,7 +108,7 @@ function snapshot(data: unknown) {
   for (const state of data.voice_states) voice(state, guild);
 }
 
-async function load(guild: string, roster: Map<string, Avatar>, preview: Preview) {
+async function load(guild: string, roster: Map<string, Avatar>, preview: Preview, retry = true): Promise<void> {
   const users = Array.from(roster.keys()).slice(0, limit);
   const keys = users.map(id => id.padStart(20, '0'));
   let rows: CachedAvatar[];
@@ -116,7 +116,15 @@ async function load(guild: string, roster: Map<string, Avatar>, preview: Preview
     rows = await phoenix.stores.sql<CachedAvatar>(query, JSON.stringify(keys), guild.padStart(20, '0'));
   } catch (error) {
     phoenix.log.warn('Unable to read muted voice preview from the local cache', error);
-    if (previews.get(guild) === preview) previews.delete(guild);
+    // The host caches the empty row even on a second hover of the same server.
+    // Retry once in place so a successful read updates that row without another hover.
+    if (previews.get(guild) !== preview) return;
+    if (retry) {
+      await phoenix.sleep(1_000);
+      if (previews.get(guild) !== preview) return;
+      if (tooltip?.isLatest?.(guild) !== false) return load(guild, roster, preview, false);
+    }
+    preview.refreshAt = retry ? 0 : Date.now() + 30_000;
     return;
   }
   // A join, leave or account switch can supersede this read.
