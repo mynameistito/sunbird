@@ -78,6 +78,22 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   return map;
 };
 
+const banner = (manifest: Phoenix.Manifest): string => {
+  const { permissions = [] } = manifest;
+  return [
+    `// @description ${manifest.description}`,
+    `// @version ${manifest.version}`,
+    `// @author ${manifest.author}`,
+    manifest.platform !== undefined && `// @platform ${[manifest.platform].flat().join(',')}`,
+    manifest.enabled === false && '// @enabled false',
+    manifest.warning && `// @warning ${manifest.warning}`,
+    manifest.unlisted && '// @unlisted',
+    manifest.minSunbird && `// @min-sunbird ${manifest.minSunbird}`,
+    manifest.restart && '// @restart',
+    permissions.length > 0 && `// @permissions ${permissions.join(' ')}`,
+  ].filter((line): line is string => typeof line === 'string').join('\n');
+};
+
 const index: Listed[] = [];
 const wasm: string[] = [];
 // Each plugin's version, which crates/runtime/src/update.rs compares to decide whether it updates.
