@@ -4,30 +4,37 @@ type Avatar = {
   discriminator?: string | null;
 };
 
-type Preview = { row?: Phoenix.Rendered[]; refreshAt?: number };
-type CachedAvatar = Avatar & { muteEnd: number | null };
+type Participant = Avatar & { channel: string };
+type Preview = { row?: Phoenix.Rendered[]; refreshAt?: number; pending?: boolean };
+type CachedAvatar = Avatar & { userId: string; total: number; muteEnd: number | null };
 
 const speaker = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm11-1v8a4.5 4.5 0 0 0 0-8zm0-5v2a7.3 7.3 0 0 1 0 14v2a9.3 9.3 0 0 0 0-18z"/></svg>';
 const person = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2a5 5 0 1 0 0 10 5 5 0 1 0 0-10zM3 22a9 8 0 0 1 18 0z"/></svg>';
 const limit = 3;
-const guilds = new Map<string, Map<string, Avatar>>();
+const guilds = new Map<string, Map<string, Participant>>();
 const previews = new Map<string, Preview>();
+let currentUser: string | undefined;
 
-// The settings row gates the entire result, including users missing from the local cache.
+// Phoenix stores effective permissions first in channel_access. Check VIEW_CHANNEL
+// before counting or limiting, even when the participant has no cached profile.
 const query = `
-  SELECT json_extract(CAST(m.v AS TEXT), '$.avatar') AS guildAvatar,
+  SELECT ltrim(ids.key, '0') AS userId, count(*) OVER () AS total,
+         json_extract(CAST(m.v AS TEXT), '$.avatar') AS guildAvatar,
          json_extract(CAST(u.v AS TEXT), '$.avatar') AS avatar,
          json_extract(CAST(u.v AS TEXT), '$.discriminator') AS discriminator,
          unixepoch(json_extract(CAST(s.v AS TEXT), '$.mute_config.end_time'), 'subsec') * 1000 AS muteEnd
   FROM user_guild_settings s
   CROSS JOIN json_each(?) ids
-  LEFT JOIN members m ON m.k = s.k || ':' || ids.value
-  LEFT JOIN users u ON u.k = ids.value
+  JOIN channel_access a ON a.k = s.k || ':' || ids.value
+  LEFT JOIN members m ON m.k = s.k || ':' || ids.key
+  LEFT JOIN users u ON u.k = ids.key
   WHERE s.k = ?
+    AND json_type(CAST(a.v AS TEXT), '$[0]') = 'integer'
+    AND (json_extract(CAST(a.v AS TEXT), '$[0]') & 1024) != 0
     AND json_extract(CAST(s.v AS TEXT), '$.muted') = 1
     AND (json_extract(CAST(s.v AS TEXT), '$.mute_config.end_time') IS NULL
          OR julianday(json_extract(CAST(s.v AS TEXT), '$.mute_config.end_time')) > julianday('now'))
-  ORDER BY ids.key`;
+  ORDER BY ids.id LIMIT ${limit}`;
 
 function avatarUrl(guild: string, user: string, profile: Avatar): string {
   const cdn = 'https://cdn.discordapp.com';
@@ -43,11 +50,18 @@ function avatarUrl(guild: string, user: string, profile: Avatar): string {
   return `${cdn}/embed/avatars/${index}.png`;
 }
 
-function invalidate(guild: string) {
-  if (!previews.delete(guild)) return;
-  // update(guild) renders synchronously. Finish the entire gateway batch before asking for a row.
-  void Promise.resolve().then(() => {
-    if (!previews.has(guild) && tooltip?.isLatest?.(guild) !== false) tooltip?.update?.(guild);
+function invalidate(guild: string, accessChanged = false) {
+  const previous = previews.get(guild);
+  if (!previous || (previous.pending && !accessChanged)) return;
+  // Clear the host's cached row even for inactive tooltips. update renders synchronously.
+  const pending = { pending: true };
+  previews.set(guild, pending);
+  if (previous.row) tooltip?.update?.(guild);
+  // Let Phoenix apply permission changes to its cache before reading it again.
+  void (accessChanged ? phoenix.sleep(500) : Promise.resolve()).then(() => {
+    if (previews.get(guild) !== pending) return;
+    previews.delete(guild);
+    if (tooltip?.isLatest?.(guild) !== false) tooltip?.update?.(guild);
   });
 }
 
@@ -89,11 +103,12 @@ function voice(state: unknown, parent?: string) {
   const member = record(state.member) ? state.member : undefined;
   const account = record(member?.user) ? member.user : undefined;
   const profile = {
+    channel: state.channel_id,
     guildAvatar: field(member?.avatar, old?.guildAvatar),
     avatar: field(account?.avatar, old?.avatar),
     discriminator: field(account?.discriminator, old?.discriminator),
   };
-  if (old && old.guildAvatar === profile.guildAvatar && old.avatar === profile.avatar &&
+  if (old?.channel === profile.channel && old.guildAvatar === profile.guildAvatar && old.avatar === profile.avatar &&
       old.discriminator === profile.discriminator) return;
   roster.set(user, profile);
   invalidate(guild);
@@ -108,9 +123,9 @@ function snapshot(data: unknown) {
   for (const state of data.voice_states) voice(state, guild);
 }
 
-async function load(guild: string, roster: Map<string, Avatar>, preview: Preview, retry = true): Promise<void> {
-  const users = Array.from(roster.keys()).slice(0, limit);
-  const keys = users.map(id => id.padStart(20, '0'));
+async function load(guild: string, roster: Map<string, Participant>, preview: Preview, retry = true): Promise<void> {
+  const keys = Object.fromEntries(Array.from(roster, ([user, { channel }]) =>
+    [user.padStart(20, '0'), channel.padStart(20, '0')]));
   let rows: CachedAvatar[];
   try {
     rows = await phoenix.stores.sql<CachedAvatar>(query, JSON.stringify(keys), guild.padStart(20, '0'));
@@ -130,10 +145,10 @@ async function load(guild: string, roster: Map<string, Avatar>, preview: Preview
   // A join, leave or account switch can supersede this read.
   if (previews.get(guild) !== preview) return;
   preview.refreshAt = Date.now() + 30_000;
-  if (rows.length === users.length) {
-    const icons = users.map((id, i) => {
+  if (rows.length) {
+    const icons = rows.map(cached => {
+      const id = cached.userId;
       const live = roster.get(id);
-      const cached = rows[i];
       const uri = avatarUrl(guild, id, {
         guildAvatar: live?.guildAvatar === undefined ? cached.guildAvatar : live.guildAvatar,
         avatar: live?.avatar === undefined ? cached.avatar : live.avatar,
@@ -142,7 +157,7 @@ async function load(guild: string, roster: Map<string, Avatar>, preview: Preview
       return { svg: person, uri, radius: 16 };
     });
     preview.row = [{ icons: [{ svg: speaker }] }, { icons }];
-    if (roster.size > limit) preview.row.push(`+${roster.size - limit}`);
+    if (rows[0].total > limit) preview.row.push(`+${rows[0].total - limit}`);
     tooltip?.update?.(guild);
   }
   // A timed mute can end without a settings event. Clear the existing row without another read.
@@ -173,6 +188,9 @@ function listen(event: Phoenix.Sig<unknown> | undefined, handler: (payload: unkn
 }
 
 const gateway = phoenix.gateway;
+listen(gateway.ready, data => {
+  currentUser = record(data) && record(data.user) && id(data.user.id) ? data.user.id : undefined;
+});
 listen(gateway.voiceStateUpdate, state => voice(state));
 listen(gateway.voiceStateUpdateBatch, batch => {
   if (Array.isArray(batch)) {
@@ -199,6 +217,16 @@ listen(gateway.readySupplemental, data => {
   for (const guild of data.guilds) snapshot(guild);
 });
 listen(gateway.guildCreate, snapshot);
+for (const event of [gateway.channelUpdate, gateway.channelDelete, gateway.guildRoleCreate,
+  gateway.guildRoleUpdate, gateway.guildRoleDelete, gateway.guildMemberUpdate, gateway.guildUpdate]) {
+  listen(event, data => {
+    if (!record(data)) return;
+    if (event === gateway.guildMemberUpdate && currentUser && record(data.user) &&
+        id(data.user.id) && data.user.id !== currentUser) return;
+    const guild = data.guild_id ?? data.id;
+    if (id(guild)) invalidate(guild, true);
+  });
+}
 listen(gateway.guildDelete, data => {
   if (!record(data) || !id(data.id)) return;
   guilds.delete(data.id);
@@ -207,4 +235,7 @@ listen(gateway.guildDelete, data => {
 listen(gateway.userGuildSettingsUpdate, data => {
   if (record(data) && id(data.guild_id)) invalidate(data.guild_id);
 });
-phoenix.onAccountSwitch(reset);
+phoenix.onAccountSwitch(user => {
+  currentUser = user;
+  reset();
+});

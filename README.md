@@ -91,7 +91,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 |---|---|
 | [`global-badges`](plugins/global-badges) | Shows user badges from other Discord client mods on profiles |
 | [`member-count`](plugins/member-count) | Shows how many members a server has, and how many are online, in its tooltip in the server list (Desktop) |
-| [`muted-voice-preview`](plugins/muted-voice-preview) | Shows voice participants' avatars when you hover over a muted server (Desktop) |
+| [`muted-voice-preview`](plugins/muted-voice-preview) | Shows avatars from voice channels you can see when you hover over a muted server (Desktop) |
 | [`permissions-viewer`](https://github.com/sunbird-tools/plugins/tree/main/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
 | [`platform-indicators`](https://github.com/sunbird-tools/plugins/tree/main/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`questify`](plugins/questify) | Notifies you of new and finished quests, and hides the ones you don't want |
