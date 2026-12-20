@@ -5,6 +5,9 @@ use plugin_harness::{
 };
 
 scenario!(counts_online_friends, |app| {
+   let blocked = app.user();
+   blocked.befriend();
+   blocked.block();
    app.user().befriend();
    app.user().befriend();
    app.change(Change::Presences);

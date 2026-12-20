@@ -1,5 +1,6 @@
 use phoenix_runtime::Decoration;
 use plugin_harness::{
+   Api,
    App,
    scenario,
 };
@@ -40,4 +41,5 @@ scenario!(keeps_the_counts_it_read_for_five_minutes, |app| {
    let recounted = server.population(99_999, 999);
 
    assert_eq!(tooltip(app, recounted.id()), ["678  12,345"]);
+   assert_eq!(app.requests(), [Api::ServerCounts]);
 });

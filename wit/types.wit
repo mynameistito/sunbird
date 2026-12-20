@@ -26,6 +26,9 @@ interface host {
    running-on: func() -> platform;
    sunbird-version: func() -> string;
    current-user: func() -> option<snowflake>;
+   /// The account the platform identifies as in front. Unlike current-user,
+   /// never falls back to the owner of a cached database.
+   front-user: func() -> option<snowflake>;
    /// Milliseconds since the Unix epoch.
    now: func() -> u64;
    /// Seconds east of UTC that the device's local time is at `at`, in

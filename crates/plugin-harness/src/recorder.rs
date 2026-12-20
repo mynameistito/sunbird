@@ -130,7 +130,7 @@ struct State {
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
    web:      Vec<(String, Response)>,
-   front:    u64,
+   front:    FrontAccount,
    switch:   Option<u64>,
    parallel: bool,
    /// The URLs the plugins asked of them, oldest first.
@@ -301,7 +301,7 @@ impl Recorder {
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
             web:      Vec::new(),
-            front:    ACCOUNT,
+            front:    FrontAccount::User(ACCOUNT),
             switch:   None,
             parallel: false,
             fetched:  Vec::new(),
@@ -401,6 +401,10 @@ impl Recorder {
       self.with(|state| state.page.clone())
    }
 
+   pub fn displace_page(&self, id: u64) {
+      self.with(|state| state.page.take_if(|(open, _)| *open == id));
+   }
+
    pub fn panel(&self) -> Option<PanelSpec> {
       self.with(|state| state.panel.clone())
    }
@@ -429,7 +433,7 @@ impl Recorder {
       self.with(|state| state.switch = Some(user));
    }
 
-   pub fn accounts(&self, front: u64, parallel: bool) {
+   pub fn accounts(&self, front: FrontAccount, parallel: bool) {
       self.with(|state| {
          state.front = front;
          state.parallel = parallel;
@@ -570,7 +574,7 @@ impl Platform for Recorder {
       self.with(|state| {
          state.fetched.push(request.url.clone());
          if let Some(user) = state.switch.take() {
-            state.front = user;
+            state.front = FrontAccount::User(user);
          }
          state
             .web
@@ -659,6 +663,9 @@ impl Platform for Recorder {
       };
       let Some((status, body)) = scripted else {
          if let Some(body) = read {
+            if request == Api::ServerCounts {
+               self.with(|state| state.requests.push(request));
+            }
             return Ok(Response {
                status: 200,
                headers: Vec::new(),
@@ -759,11 +766,18 @@ impl Platform for Recorder {
    }
 
    fn front_account(&self) -> FrontAccount {
-      self.with(|state| FrontAccount::User(state.front))
+      self.with(|state| state.front)
+   }
+
+   fn verified_front_user(&self) -> Option<u64> {
+      match self.front_account() {
+         FrontAccount::User(user) => Some(user),
+         FrontAccount::NotReady | FrontAccount::Untracked => None,
+      }
    }
 
    fn only_account(&self, user: u64) -> bool {
-      self.with(|state| !state.parallel && state.front == user)
+      self.with(|state| !state.parallel && state.front == FrontAccount::User(user))
    }
 
    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -924,10 +938,14 @@ impl Platform for Recorder {
       self.with(|state| state.page = Some((id, page.clone())));
    }
 
+   fn dialog_open(&self, id: u64) -> bool {
+      self.with(|state| state.page.as_ref().is_some_and(|(open, _)| *open == id))
+   }
+
    fn close_page(&self, id: u64) {
       record(format!("close_page {id:?}"));
       self.free(&format!("page {id}"));
-      self.with(|state| state.page.take_if(|(open, _)| *open == id));
+      self.displace_page(id);
    }
 
    fn command_removed(&self, id: u64) {

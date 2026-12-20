@@ -142,7 +142,9 @@ pub struct Me {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Properties {}
+pub struct Properties {
+   pub name: String,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Guild {
@@ -204,9 +206,11 @@ pub struct GuildSettings {
 /// `GET /users/@me/relationships` do not.
 #[derive(Serialize, Deserialize)]
 pub struct Relationship {
-   pub id:   String,
+   pub id:           String,
    #[serde(rename = "type")]
-   pub kind: u8,
+   pub kind:         u8,
+   #[serde(default)]
+   pub user_ignored: bool,
 }
 
 /// The `user_settings_proto` row holding the account's

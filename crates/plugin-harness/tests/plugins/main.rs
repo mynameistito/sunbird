@@ -65,6 +65,7 @@ mod reverse_image_search;
 mod scroll_speed_fix;
 mod send_and_forget;
 mod send_timestamps;
+mod server_info;
 mod server_list_indicators;
 mod session_notifier;
 mod shortcut_screenshare;

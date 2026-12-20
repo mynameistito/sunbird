@@ -485,6 +485,8 @@ interface ui {
    /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
    /// under `root`.
    open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
+   /// Whether this dialog is still open, even if its dismissed event has not arrived.
+   dialog-open: func(dialog: borrow<mounted>) -> bool;
    /// `root` as a floating panel over Discord's own window, drawn like a page and redrawn as
    /// nodes change. Desktop only. The root's tag gets `dismissed` when the user closes it.
    /// `header` is a second tree drawn before the collapse and close controls, redrawn as its

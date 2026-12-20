@@ -598,6 +598,10 @@ pub(crate) fn is_open(id: u64) -> bool {
    lock(&PAGES).contains_key(&id)
 }
 
+pub(crate) fn dialog_open(id: u64) -> bool {
+   lock(&PAGES).get(&id).is_some_and(|page| page.dialog.is_some())
+}
+
 /// Forgets page `id`, closing it on screen when the plugin asked.
 pub(crate) fn close(id: u64) {
    let Some(page) = lock(&PAGES).remove(&id) else {

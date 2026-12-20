@@ -251,6 +251,17 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
+fn withdraw_page(id: u64) {
+   let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(&shown) = pages.get(&id) {
+      // A concurrent handle drop must wait until the last drawing is gone.
+      modal::revoke_page(shown);
+      pages.remove(&id);
+      drop(pages);
+      modal::recycle_page_later(None, &[id]);
+   }
+}
+
 /// What a wasm plugin's `floating-panel` record draws around its nodes.
 const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
    floating_panels::Chrome {
@@ -1016,6 +1027,10 @@ impl Platform for Desktop {
          .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
 
+   fn verified_front_user(&self) -> Option<u64> {
+      phoenix_runtime::store::verified_front_user(&phoenix_runtime::state()?.files_dir())
+   }
+
    fn only_account(&self, user: u64) -> bool {
       clients::only(user)
    }
@@ -1287,20 +1302,15 @@ impl Platform for Desktop {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
       let dismissed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-         PAGES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-         // Its nodes carry the page's own id, and its boxes are freed once
-         // the modal has faded, since its closing frames still draw them.
-         modal::recycle_page_later(None, &[id]);
+         // Drop the fading snapshot before the runtime releases the plugin's handle.
+         withdraw_page(id);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
-      let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
-      PAGES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .insert(id, shown);
+      let spec = page_modal(id, page, true);
+      // A dismissal worker must see the new mapping even on the first frame.
+      let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+      let shown = modal::open_page_closing(spec, Some(dismissed));
+      pages.insert(id, shown);
       Ok(())
    }
 
@@ -1324,18 +1334,20 @@ impl Platform for Desktop {
       modal::retire_sliders(modal::page_outside_modal(id), page.header.as_ref());
    }
 
+   fn dialog_open(&self, id: u64) -> bool {
+      let shown = PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&id)
+         .copied();
+      shown.is_some_and(modal::holds_page)
+   }
+
    fn close_page(&self, id: u64) {
       if floating_panels::close(id) {
          return;
       }
-      let shown = PAGES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .remove(&id);
-      if let Some(shown) = shown {
-         modal::close_page(shown);
-         modal::recycle_page_later(None, &[id]);
-      }
+      withdraw_page(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {

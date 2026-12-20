@@ -96,6 +96,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins in
 | [`questify`](plugins/questify) | Notifies you of new and finished quests, and hides the ones you don't want |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
 | [`reviewdb`](https://github.com/sunbird-tools/plugins/tree/main/reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`server-info`](plugins/server-info) | Right-click a server to see its details and cached friends, blocked and ignored members (Desktop). Original idea by Ven and Nuckyz from [Vencord](https://github.com/Vendicated/Vencord/tree/main/src/plugins/serverInfo). |
 | [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
 | [`session-notifier`](plugins/session-notifier) | Notifies you when your account signs in on a new device |
 | [`shortcut-screenshare`](plugins/shortcut-screenshare) | Starts, stops and switches a screen share of a display, a camera or the window in front from global shortcuts (Windows x86-64) |

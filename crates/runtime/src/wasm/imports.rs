@@ -199,6 +199,10 @@ impl host::Host for Guest {
       crate::account::current_user()
    }
 
+   fn front_user(&mut self) -> Option<u64> {
+      crate::platform()?.verified_front_user()
+   }
+
    fn now(&mut self) -> u64 {
       SystemTime::now()
          .duration_since(UNIX_EPOCH)
@@ -2102,28 +2106,56 @@ impl stores::Host for Guest {
    }
 }
 
+async fn query_store(
+   plugin: &Arc<Shared>,
+   user: Option<u64>,
+   query: String,
+   args: Vec<String>,
+) -> Result<stores::Rows, String> {
+   let files = crate::state().ok_or("the runtime has not started")?.files_dir();
+   off_thread(plugin, move || {
+      let check = || {
+         if user.is_some() && crate::platform().and_then(|p| p.verified_front_user()) != user {
+            return Err("foreground account unavailable");
+         }
+         Ok(())
+      };
+      check()?;
+      let database = match user {
+         Some(id) => files.join("store").join(id.to_string()).join("cache.sqlite"),
+         None => crate::store::database(&files).map_err(|err| err.to_string())?,
+      };
+      let found = crate::store::query(&database, &query, &args).map_err(|err| err.to_string())?;
+      check()?;
+      Ok(stores::Rows {
+         columns: found.columns,
+         rows:    found
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().map(stores::Cell::from).collect())
+            .collect(),
+      })
+   })
+   .await
+   .ok_or("no thread")?
+}
+
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
       accessor: &Accessor<T, Self>,
       query: String,
       args: Vec<String>,
    ) -> Result<stores::Rows, String> {
-      let files = crate::state().ok_or("the runtime has not started")?.files_dir();
-      off_thread(&owner(accessor), move || {
-         let found = crate::store::database(&files)
-            .and_then(|database| crate::store::query(&database, &query, &args))
-            .map_err(|err| err.to_string())?;
-         Ok(stores::Rows {
-            columns: found.columns,
-            rows:    found
-               .rows
-               .into_iter()
-               .map(|row| row.into_iter().map(stores::Cell::from).collect())
-               .collect(),
-         })
-      })
-      .await
-      .ok_or("no thread")?
+      query_store(&owner(accessor), None, query, args).await
+   }
+
+   async fn sql_for_front(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      query: String,
+      args: Vec<String>,
+   ) -> Result<stores::Rows, String> {
+      query_store(&owner(accessor), Some(user), query, args).await
    }
 
    async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
@@ -3477,6 +3509,11 @@ impl ui::Host for Guest {
       footer: Option<Resource<Node>>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.show_dialog(dialog, &root, footer.as_ref())
+   }
+
+   fn dialog_open(&mut self, dialog: Resource<Mounted>) -> bool {
+      matches!(self.table.get(&dialog), Ok(Mounted::Page(id))
+         if pages::dialog_open(*id) && crate::platform().is_some_and(|p| p.dialog_open(*id)))
    }
 
    fn decorate(

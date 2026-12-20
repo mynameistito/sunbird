@@ -70,6 +70,10 @@ interface stores {
 
    /// `args` bind to `?` as text.
    sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   /// Query only this user's cache, with no fallback. The foreground user must
+   /// match before and after the read. A switch away and back between those
+   /// checks can go undetected.
+   sql-for-front: async func(user: snowflake, query: string, args: list<string>) -> result<rows, string>;
    /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
    /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
    find-message: async func(id: snowflake) -> option<message>;

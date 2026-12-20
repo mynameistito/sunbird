@@ -183,6 +183,19 @@ fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
 /// on a run that can't, so the newer copy wins.
 #[must_use]
 pub fn front_account(files: &Path) -> Option<String> {
+   resolve_front(files, None)
+}
+
+/// A running account selected by the switcher, or a session only when
+/// Discord runs that client alone. Conflicting switcher selections fail closed.
+#[must_use]
+pub fn verified_front_user(files: &Path) -> Option<u64> {
+   let platform = crate::platform()?;
+   let only = |id: &str| id.parse().is_ok_and(|user| platform.only_account(user));
+   resolve_front(files, Some(&only))?.parse().ok()
+}
+
+fn resolve_front(files: &Path, only: Option<&dyn Fn(&str) -> bool>) -> Option<String> {
    let explicit = env::var_os("LIBDISCORD_ROAMING_DIR")
       .filter(|dir| !dir.is_empty())
       .map(PathBuf::from);
@@ -199,9 +212,13 @@ pub fn front_account(files: &Path) -> Option<String> {
          .filter(|dir| !dir.is_empty())
          .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
    });
-   front_in(files, roaming.as_deref(), own, |user| {
-      crate::platform().is_some_and(|platform| platform.runs_account(user))
-   })
+   front_in(
+      files,
+      roaming.as_deref(),
+      own,
+      |user| crate::platform().is_some_and(|platform| platform.runs_account(user)),
+      only,
+   )
 }
 
 /// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
@@ -210,6 +227,7 @@ fn front_in(
    roaming: Option<&Path>,
    own: bool,
    runs: impl Fn(u64) -> bool,
+   only: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<String> {
    #[derive(serde::Deserialize)]
    struct Session {
@@ -224,7 +242,9 @@ fn front_in(
 
    // An id, never a path.
    let id = |id: &String| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
-   let session = [Some(files), roaming]
+   // The legacy lookup uses the newest file even across installs. For a verified
+   // lookup only this install's sessions matching the sole client are evidence.
+   let session = [Some(files), roaming.filter(|_| own || only.is_none())]
       .into_iter()
       .flatten()
       .filter_map(|dir| {
@@ -233,23 +253,29 @@ fn front_in(
          let session = serde_json::from_slice::<Session>(&fs::read(&path).ok()?).ok()?;
          Some((written, session.user_id))
       })
+      .filter(|(_, user)| only.is_none_or(|check| id(user) && check(user)))
       .max()
       .map(|(_, user)| user)
       .filter(id);
    let prefs = [Some(files), roaming.filter(|_| own)];
-   let main = ["roaming_prefs.json", "device_prefs.json"]
+   let mut selections = ["roaming_prefs.json", "device_prefs.json"]
       .into_iter()
       .flat_map(|name| prefs.into_iter().flatten().map(move |dir| dir.join(name)))
-      .find_map(|path| {
+      .filter_map(|path| {
          serde_json::from_slice::<Prefs>(&fs::read(path).ok()?)
             .ok()?
             .main_account
             .filter(id)
       });
+   let main = selections.next();
+   // Both clients can run during a switch. File order alone cannot verify the selection.
+   if only.is_some() && selections.any(|other| main.as_ref() != Some(&other)) {
+      return None;
+   }
    let switched = main
       .clone()
       .filter(|user| user.parse::<u64>().is_ok_and(&runs));
-   switched.or(session).or(main)
+   switched.or(session).or_else(|| main.filter(|id| only.is_none_or(|check| check(id))))
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -450,7 +476,11 @@ mod tests {
       };
       // Only `files`, so a real Discord's roaming folder never counts.
       let database = |runs: &dyn Fn(u64) -> bool| {
-         cache_of(&files, front_in(&files, None, false, runs).as_deref()).unwrap()
+         cache_of(
+            &files,
+            front_in(&files, None, false, runs, None).as_deref(),
+         )
+         .unwrap()
       };
       let nothing_runs = |_| false;
       let front = cache("1", 60);
@@ -477,6 +507,9 @@ mod tests {
       )
       .unwrap();
       assert_eq!(database(&nothing_runs), front);
+      let verified =
+         |only: &dyn Fn(&str) -> bool| front_in(&files, None, false, |user| user == 3, Some(only));
+      assert_eq!(verified(&|_| false).as_deref(), Some("3"));
       // The switcher moves `desktop.main_account` and leaves `session.json`.
       assert_eq!(database(&|user| user == 3), switched);
       prefs("roaming_prefs.json", "../3");
@@ -484,6 +517,29 @@ mod tests {
       prefs("roaming_prefs.json", "2");
       assert_eq!(database(&|user| user == 3), front);
       assert_eq!(database(&|user| user == 2), newest);
+      let both = || front_in(&files, None, false, |_| true, Some(&|_| false));
+      assert_eq!(both(), None);
+      prefs("device_prefs.json", "2");
+      assert_eq!(both().as_deref(), Some("2"));
+      assert_eq!(verified(&|_| false), None);
+      assert_eq!(verified(&|user| user == "1").as_deref(), Some("1"));
+      let roaming = files.join("roaming");
+      fs::create_dir(&roaming).unwrap();
+      fs::write(roaming.join("session.json"), r#"{"user_id":"4"}"#).unwrap();
+      fs::File::options()
+         .write(true)
+         .open(files.join("session.json"))
+         .unwrap()
+         .set_modified(SystemTime::now() - Duration::from_secs(60))
+         .unwrap();
+      let session = |own, only: Option<&dyn Fn(&str) -> bool>| {
+         front_in(&files, Some(&roaming), own, |_| false, only)
+      };
+      assert_eq!(session(false, None).as_deref(), Some("4"));
+      for own in [false, true] {
+         assert_eq!(session(own, Some(&|id| id == "1")).as_deref(), Some("1"));
+      }
+      assert_eq!(session(false, Some(&|id| id == "4")), None);
       fs::remove_dir_all(&files).unwrap();
    }
 

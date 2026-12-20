@@ -89,6 +89,12 @@ pub fn username(user: u64) -> String {
 /// user and draws no member decorations for it.
 const FIRST: u64 = 1 << 50;
 
+enum Relationship {
+   Friend,
+   Blocked,
+   Ignored,
+}
+
 #[derive(Default)]
 pub struct Discord {
    servers:   Vec<(u64, Server)>,
@@ -102,8 +108,7 @@ pub struct Discord {
    devices:   Vec<Device>,
    /// The URLs of the account's favorite GIFs, in the picker's order.
    favorites: Vec<String>,
-   /// The friends who are online.
-   online:    Vec<u64>,
+   relationships: BTreeMap<u64, Relationship>,
    /// Others do not see what the account plays.
    hidden:    bool,
    /// The language Discord is set to, American English when empty.
@@ -223,12 +228,28 @@ impl Discord {
 
    /// Makes `user` a friend who is online.
    pub fn befriend(&mut self, user: u64) {
-      self.online.push(user);
+      self.relationships.insert(user, Relationship::Friend);
+   }
+
+   pub fn block(&mut self, user: u64) {
+      self.relationships.insert(user, Relationship::Blocked);
+   }
+
+   pub fn ignore(&mut self, user: u64) {
+      self.relationships.insert(user, Relationship::Ignored);
+   }
+
+   pub fn forgive(&mut self, user: u64) {
+      self.relationships.remove(&user);
    }
 
    /// The friends who are online.
    pub fn online_friends(&self) -> Vec<u64> {
-      self.online.clone()
+      self
+         .relationships
+         .iter()
+         .filter_map(|(&id, relation)| matches!(relation, Relationship::Friend).then_some(id))
+         .collect()
    }
 
    pub const fn shows_game(&self) -> bool {
@@ -440,9 +461,11 @@ impl Discord {
             system:        false,
          })?);
       }
-      for (id, server) in &self.servers {
+      for (index, (id, server)) in self.servers.iter().enumerate() {
          rows.push(Row::new(Table::Guilds, cache::key(*id), &cache::Guild {
-            properties:   cache::Properties {},
+            properties:   cache::Properties {
+               name: format!("server {}", index + 1),
+            },
             member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
             joined_at_ms: 0,
          })?);
@@ -535,13 +558,19 @@ impl Discord {
             )?);
          }
       }
-      for friend in &self.online {
+      for (&user, relation) in &self.relationships {
+         let kind = match relation {
+            Relationship::Friend => 1,
+            Relationship::Blocked => 2,
+            Relationship::Ignored => 0,
+         };
          rows.push(Row::new(
             Table::Relationships,
-            cache::key(*friend),
+            cache::key(user),
             &cache::Relationship {
-               id:   friend.to_string(),
-               kind: 1,
+               id: user.to_string(),
+               kind,
+               user_ignored: matches!(relation, Relationship::Ignored),
             },
          )?);
       }

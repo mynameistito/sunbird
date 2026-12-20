@@ -1431,6 +1431,21 @@ impl App {
          .collect()
    }
 
+   /// Presses a server menu row, even if the server has no cache entry yet.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin registered no such row or does not settle.
+   pub fn press_server_action(&self, server: u64, label: &str) {
+      let (id, _) = RECORDER
+         .actions(MenuTarget::Guild)
+         .into_iter()
+         .find(|(_, name)| name == label)
+         .unwrap_or_else(|| panic!("no server action named {label:?}"));
+      phoenix_runtime::wasm_menu_press(id, None, MenuTarget::Guild, server);
+      self.settle();
+   }
+
    /// Every row the plugin added to the menu on a channel, in the order it
    /// added them. Empty on a client with no such menu.
    #[must_use]
@@ -1704,7 +1719,12 @@ impl App {
 
    /// The front user and whether another client is signed in at the same time.
    pub fn accounts(&self, front: u64, parallel: bool) {
-      RECORDER.accounts(front, parallel);
+      RECORDER.accounts(phoenix_runtime::account::FrontAccount::User(front), parallel);
+   }
+
+   /// The platform cannot tell which account is in front, but the cache still exists.
+   pub fn untracked_account(&self) {
+      RECORDER.accounts(phoenix_runtime::account::FrontAccount::Untracked, true);
    }
 
    /// Has the web page at `url` answer with `html` from here on.
@@ -1766,6 +1786,12 @@ impl App {
       RECORDER.looks()
    }
 
+   /// Whether the plugin has a page or dialog on screen.
+   #[must_use]
+   pub fn page_open(&self) -> bool {
+      RECORDER.page().is_some()
+   }
+
    /// The page the plugin has open.
    ///
    /// # Panics
@@ -1800,14 +1826,32 @@ impl App {
 
    /// Waits up to ten seconds for a delayed plugin action, delivering voice updates.
    pub fn wait_until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+      self.wait_until_with_timeout(what, Duration::from_secs(10), done);
+   }
+
+   /// Polls for a delayed plugin action, delivering voice updates between checks.
+   ///
+   /// # Panics
+   ///
+   /// When the action is not observed within `timeout`.
+   pub fn wait_until_with_timeout(
+      &self,
+      what: &str,
+      timeout: Duration,
+      done: impl Fn(&Self) -> bool,
+   ) {
       let started = Instant::now();
-      while !done(self) {
+      loop {
+         let ready = done(self);
          assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{what} didn't happen within ten seconds as {}, the plugin called:\n{}",
+            started.elapsed() <= timeout,
+            "{what} didn't happen within {timeout:?} as {}, the plugin called:\n{}",
             self.host,
             self.session.trace().join("\n")
          );
+         if ready {
+            break;
+         }
          thread::sleep(POLL);
          self.tell_voice();
       }
@@ -2040,6 +2084,24 @@ impl App {
          .count()
    }
 
+   /// Leaves the startup session pointing to another cache after an account switch.
+   ///
+   /// # Panics
+   ///
+   /// When creating the fixture fails.
+   pub fn stale_session(&self) {
+      let files = phoenix_runtime::state().expect("started").files_dir();
+      let other = ACCOUNT + 1;
+      let dir = files.join("store").join(other.to_string());
+      std::fs::create_dir_all(&dir).unwrap();
+      std::fs::write(dir.join("cache.sqlite"), []).unwrap();
+      std::fs::write(
+         files.join("session.json"),
+         format!(r#"{{"user_id":"{other}"}}"#),
+      )
+      .unwrap();
+   }
+
    /// Adds one signed-out account. Its cache exposes keys alone, so a
    /// presence check that tries to read the message body will fail.
    ///
@@ -2112,6 +2174,12 @@ impl App {
    ///
    /// When the Discord build has no event for it.
    pub fn change(&self, change: Change) {
+      match change {
+         Change::Blocked { user } => RECORDER.discord(|discord| discord.block(user)),
+         Change::Ignored { user } => RECORDER.discord(|discord| discord.ignore(user)),
+         Change::Forgiven { user } => RECORDER.discord(|discord| discord.forgive(user)),
+         _ => {},
+      }
       assert!(
          self
             .session
@@ -2350,6 +2418,14 @@ impl User {
       stream_frame(self.0)
    }
 
+   pub fn block(self) {
+      RECORDER.discord(|discord| discord.block(self.0));
+   }
+
+   pub fn ignore(self) {
+      RECORDER.discord(|discord| discord.ignore(self.0));
+   }
+
    /// Makes them a friend of the account who is online.
    pub fn befriend(self) {
       RECORDER.discord(|discord| discord.befriend(self.0));
@@ -2446,6 +2522,16 @@ pub struct Page<'app> {
 }
 
 impl Page<'_> {
+   /// Simulates a native replacement without a dismissal callback.
+   pub fn displace(&self) {
+      RECORDER.displace_page(self.id);
+   }
+
+   #[must_use]
+   pub fn released(&self) -> bool {
+      !RECORDER.kept().contains(&format!("page {}", self.id))
+   }
+
    #[must_use]
    pub fn title(&self) -> &str {
       &self.spec.title
@@ -2540,7 +2626,7 @@ impl Page<'_> {
       self.app.settle();
    }
 
-   /// Picks `value` in its select dropdown `select`, counted from 0 from the
+   /// Picks `value` in its dropdown or tab bar `select`, counted from 0 from the
    /// top.
    ///
    /// # Panics
@@ -2552,7 +2638,9 @@ impl Page<'_> {
          .nodes()
          .into_iter()
          .filter_map(|node| match &node.kind {
-            PageKind::Select { entries, .. } => Some((node.key, entries)),
+            PageKind::Select { entries, .. } | PageKind::Tabs { entries, .. } => {
+               Some((node.key, entries))
+            },
             _ => None,
          })
          .collect::<Vec<_>>();

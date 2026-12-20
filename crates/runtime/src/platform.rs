@@ -1257,6 +1257,12 @@ pub trait Platform: Sync {
       FrontAccount::Untracked
    }
 
+   /// The foreground user for account-specific views. A cache or a startup
+   /// session alone does not establish which account is on screen.
+   fn verified_front_user(&self) -> Option<u64> {
+      None
+   }
+
    /// Whether a client signed in as `user` runs now, which tells the account
    /// Discord's switcher names from one it no longer runs. False where the
    /// platform can't tell.
@@ -1485,6 +1491,11 @@ pub trait Platform: Sync {
 
    /// Redraws open page `id` from `page`.
    fn update_page(&self, _id: u64, _page: &PageSpec) {}
+
+   /// Hosts that can displace a dialog without sending Dismissed check its native lifetime.
+   fn dialog_open(&self, _id: u64) -> bool {
+      true
+   }
 
    fn close_page(&self, _id: u64) {}
 

@@ -891,7 +891,7 @@ impl ModalState {
       }
    }
 
-   fn open(&mut self, modal: ActiveModal, now: Instant) {
+   fn open(&mut self, mut modal: ActiveModal, now: Instant) {
       if self.active.is_none() {
          if let Some(tr) = self.transition {
             let (pos, vel, _) = tr.sample(now);
@@ -901,8 +901,60 @@ impl ModalState {
             self.transition = Some(Transition::open(now));
          }
       }
+      // Transfer the page under the same lock as close_page. A snapshot taken
+      // before opening the prompt could restore a page closed in between.
+      if let ActiveModal::Choice { under, .. }
+      | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+      | ActiveModal::CodeEditor(CodeEditorModal { under, .. }) = &mut modal
+      {
+         *under = match self.active.take() {
+            Some(ActiveModal::Page { id, spec }) => Some((id, spec)),
+            Some(
+               ActiveModal::Choice { under, .. }
+               | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+               | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+            ) => under,
+            None => None,
+         };
+      }
       self.closing = None;
       self.active = Some(modal);
+   }
+
+   fn page_mut(&mut self, id: u64) -> Option<&mut PageModalSpec> {
+      match self.active.as_mut()? {
+         ActiveModal::Page { id: current, spec } => (*current == id).then_some(spec),
+         ActiveModal::Choice { under, .. }
+         | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+         | ActiveModal::CodeEditor(CodeEditorModal { under, .. }) => {
+            let (page, spec) = under.as_mut()?;
+            (*page == id).then_some(spec)
+         },
+      }
+   }
+
+   fn remove_under(&mut self, id: u64) -> bool {
+      match self.active.as_mut() {
+         Some(
+            ActiveModal::Choice { under, .. }
+            | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+            | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+         ) => under.take_if(|(page, _)| *page == id).is_some(),
+         _ => false,
+      }
+   }
+
+   fn revoke_page(&mut self, id: u64) {
+      if self.remove_under(id) {
+         return;
+      }
+      let matches_page = |modal: &mut ActiveModal| {
+         matches!(modal, ActiveModal::Page { id: page, .. } if *page == id)
+      };
+      if self.active.take_if(matches_page).is_some() || self.closing.take_if(matches_page).is_some()
+      {
+         self.transition = None;
+      }
    }
 
    fn close(&mut self, now: Instant) -> bool {
@@ -2663,16 +2715,6 @@ pub fn open_choice(
       return choice;
    }
    resolve_pending_choice();
-   let under = match active_modal().active.as_ref() {
-      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
-      Some(
-         ActiveModal::Choice { under, .. }
-         | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
-         | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
-      ) => under.clone(),
-      _ => None,
-   };
-
    let mut sections = Vec::with_capacity(2);
    if let Some(body) = body {
       sections.push(body);
@@ -2707,7 +2749,7 @@ pub fn open_choice(
          frames: Vec::new(),
       },
       choice: Arc::clone(&choice),
-      under,
+      under: None,
    });
    choice
 }
@@ -2779,19 +2821,12 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
    }
 }
 
-/// Swaps the sections of page `id`, on screen or under a choose dialog.
+/// Swaps the sections of page `id`, on screen or under a prompt.
 /// False when that page is gone.
 pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
    let mut guard = active_modal();
-   let slot = match guard.active.as_mut() {
-      Some(
-         ActiveModal::Page { id: cur, spec }
-         | ActiveModal::Choice {
-            under: Some((cur, spec)),
-            ..
-         },
-      ) if *cur == id => spec,
-      _ => return false,
+   let Some(slot) = guard.page_mut(id) else {
+      return false;
    };
    // Keep a draft through a switch press or an async settings redefinition.
    if let Some((key, pending)) = secret_editor(slot) {
@@ -2818,19 +2853,22 @@ pub fn page_open(id: u64) -> bool {
    VISIBLE_PAGE.load(Ordering::Acquire) == id
 }
 
+/// A temporary prompt can cover the page without replacing it.
+pub fn holds_page(id: u64) -> bool {
+   active_modal().page_mut(id).is_some()
+}
+
+/// A plugin may withdraw account data. Discard its drawing even during a fade.
+/// The caller schedules a redraw with recycle_page_later.
+pub fn revoke_page(id: u64) {
+   active_modal().revoke_page(id);
+}
+
 /// Closes page `id`, on screen or under a dialog, and says whether it was
 /// there to close, so a caller frees its boxes only when it was.
 pub fn close_page(id: u64) -> bool {
    let mut guard = active_modal();
-   if let Some(
-      ActiveModal::Choice { under, .. }
-      | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
-      | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
-   ) = guard.active.as_mut()
-      && under.as_ref().is_some_and(|(page, _)| *page == id)
-   {
-      // Out from under the dialog, so answering that one uncovers nothing.
-      *under = None;
+   if guard.remove_under(id) {
       return true;
    }
    if matches!(&guard.active, Some(ActiveModal::Page { id: cur, .. }) if *cur == id)
@@ -2846,14 +2884,13 @@ pub fn close_page(id: u64) -> bool {
 /// Opens a native GPUI multiline code editor modal for `plugin`.
 pub fn open_code_editor(plugin: String, initial_source: String) {
    resolve_pending_choice();
-   let under = page_shown();
    set_active(ActiveModal::CodeEditor(CodeEditorModal {
       plugin,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
       excerpt: None,
       preview: None,
-      under,
+      under: None,
    }));
 }
 
@@ -2866,14 +2903,6 @@ pub fn open_install_url() {
       status:       FieldStatus::Idle,
       under:        None,
    }));
-}
-
-/// The page on screen, which a field opened over it returns to.
-fn page_shown() -> Option<(u64, PageModalSpec)> {
-   match active_modal().active.as_ref() {
-      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
-      _ => None,
-   }
 }
 
 /// Opens the one-line field for `prompt`, which gets the text when it is
@@ -6833,6 +6862,113 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn a_prompt_can_only_restore_the_page_still_open_when_it_takes_over() {
+      use super::{
+         ActiveModal,
+         Arc,
+         Choice,
+         CodeEditorModal,
+         FieldStatus,
+         FieldTarget,
+         InstallUrlModal,
+         Instant,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let now = Instant::now();
+      let spec = || PageModalSpec {
+         title: String::new(),
+         sections: Vec::new(),
+         frames: Vec::new(),
+      };
+      let prompt = || ActiveModal::Choice {
+         spec: spec(),
+         choice: Arc::new(Choice::new()),
+         under: None,
+      };
+      let editor = || {
+         ActiveModal::CodeEditor(CodeEditorModal {
+            plugin: String::new(),
+            pending_init: None,
+            status: FieldStatus::Idle,
+            excerpt: None,
+            preview: None,
+            under: None,
+         })
+      };
+      let mut state = ModalState::empty();
+      let install = || {
+         ActiveModal::InstallUrl(InstallUrlModal {
+            target:       FieldTarget::Install,
+            pending_init: None,
+            status:       FieldStatus::Idle,
+            under:        None,
+         })
+      };
+      state.open(ActiveModal::Page { id: 1, spec: spec() }, now);
+      let pending = prompt();
+      state.close(now);
+      state.open(pending, now);
+      state.open(editor(), now);
+      assert!(state.page_mut(1).is_none());
+      state.close(now);
+      assert!(state.active.is_none());
+
+      state.open(ActiveModal::Page { id: 2, spec: spec() }, now);
+      state.open(prompt(), now);
+      state.open(prompt(), now);
+      state.open(editor(), now);
+      state.open(editor(), now);
+      state.open(install(), now);
+      assert!(state.page_mut(1).is_none());
+      state.page_mut(2).unwrap().title = "Updated".into();
+      state.close(now);
+      assert!(matches!(
+         &state.active,
+         Some(ActiveModal::Page { id: 2, spec }) if spec.title == "Updated"
+      ));
+
+      state.open(ActiveModal::Page { id: 3, spec: spec() }, now);
+      state.open(install(), now);
+      assert!(state.page_mut(3).is_some());
+      state.revoke_page(3);
+      assert!(state.close(now));
+      assert!(state.active.is_none());
+   }
+
+   #[test]
+   fn revocation_discards_visible_and_fading_pages() {
+      use super::{
+         ActiveModal,
+         Instant,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let now = Instant::now();
+      for fading in [false, true] {
+         let mut state = ModalState::empty();
+         state.open(ActiveModal::Page {
+            id: 7,
+            spec: PageModalSpec {
+               title: "Private".into(),
+               sections: Vec::new(),
+               frames: Vec::new(),
+            },
+         }, now);
+         if fading {
+            state.close(now);
+         }
+         state.revoke_page(6);
+         assert!(state.is_visible());
+         state.revoke_page(7);
+         assert!(!state.is_visible());
+         assert!(state.transition.is_none());
+      }
+   }
+
    #[test]
    fn an_update_retires_only_the_sliders_it_dropped() {
       use phoenix_runtime::{

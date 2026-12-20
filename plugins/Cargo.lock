@@ -626,6 +626,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "server-info"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "server-list-indicators"
 version = "1.1.0"
 dependencies = [
