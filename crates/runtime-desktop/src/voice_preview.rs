@@ -561,11 +561,7 @@ impl ChannelLabel {
       let (tx, rx) = mpsc::channel::<Weak<Self>>();
       if let Err(err) = std::thread::Builder::new()
          .name("voice-label".to_owned())
-         .spawn(move || {
-            for pending in rx {
-               Self::resolve(&pending);
-            }
-         })
+         .spawn(move || Self::run(&rx, channel_name))
       {
          log::warn!("voice label worker: {err}");
          return false;
@@ -573,23 +569,38 @@ impl ChannelLabel {
       WORKER.get_or_init(|| tx).send(label).is_ok()
    }
 
-   fn resolve(pending: &Weak<Self>) {
-      for delay in [0, 100, 300] {
-         if pending.strong_count() == 0 {
-            return;
-         }
-         if delay != 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-         }
-         let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade()) else {
-            return;
-         };
-         if let Some(name) = channel_name(&card) {
-            if let Some(active) = pending.upgrade() {
-               let _ = active.name.set(name);
-               modal::refresh_overlays();
+   fn run(
+      rx: &std::sync::mpsc::Receiver<Weak<Self>>,
+      mut lookup: impl FnMut(&VoicePreview) -> Option<String>,
+   ) {
+      use std::{
+         sync::mpsc::RecvTimeoutError,
+         time::Duration,
+      };
+
+      const DELAYS: [u64; 4] = [100, 300, 1000, 2000];
+      while let Ok(mut pending) = rx.recv() {
+         let mut delays = DELAYS.into_iter();
+         while let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade()) {
+            if let Some(name) = lookup(&card) {
+               if let Some(active) = pending.upgrade() {
+                  let _ = active.name.set(name);
+                  modal::refresh_overlays();
+               }
+               break;
             }
-            return;
+            // Keep retrying a visible card at most once per five seconds
+            // after the initial burst. A new hover interrupts the wait.
+            drop(card);
+            let delay = Duration::from_millis(delays.next().unwrap_or(5000));
+            match rx.recv_timeout(delay) {
+               Ok(next) => {
+                  pending = next;
+                  delays = DELAYS.into_iter();
+               },
+               Err(RecvTimeoutError::Timeout) => {},
+               Err(RecvTimeoutError::Disconnected) => return,
+            }
          }
       }
    }
@@ -851,6 +862,33 @@ mod tests {
          participants: Vec::new(),
          total:        1,
       })
+   }
+
+   #[test]
+   fn visible_channel_recovers_after_three_misses_without_another_hover() {
+      use std::sync::{
+         Arc,
+         OnceLock,
+         mpsc,
+      };
+      let card = speaker();
+      let label = Arc::new(super::ChannelLabel {
+         preview: Arc::downgrade(&card),
+         name:    OnceLock::new(),
+      });
+      let (tx, rx) = mpsc::channel();
+      tx.send(Arc::downgrade(&label)).unwrap();
+      let mut sender = Some(tx);
+      let mut attempts = 0;
+      super::ChannelLabel::run(&rx, |_| {
+         attempts += 1;
+         if attempts == 4 {
+            drop(sender.take());
+            return Some("General".to_owned());
+         }
+         None
+      });
+      assert_eq!(label.name.get().map(String::as_str), Some("General"));
    }
 
    #[test]
