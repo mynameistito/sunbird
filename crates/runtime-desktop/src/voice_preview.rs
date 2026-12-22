@@ -1,12 +1,16 @@
 //! Interactive voice previews for member-name decorations. The drawing cache
-//! owns each preview. Mouse listeners carry only the member's snowflake.
+//! owns each preview. The input dispatcher hit-tests painted speaker bounds.
 
 use std::{
-   cell::Cell,
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::HashMap,
    ffi::c_void,
    sync::{
       Arc,
-      OnceLock,
+      Weak,
       atomic::{
          AtomicU64,
          Ordering,
@@ -15,7 +19,8 @@ use std::{
 };
 
 use phoenix_runtime::VoicePreview;
-use phoenix_sigs::locate::scroll::MouseMove;
+#[cfg(any(x86_desktop, target_os = "macos", test))]
+use phoenix_sigs::locate::gpui::POINTER_INPUT;
 
 use crate::{
    gpui::{
@@ -44,23 +49,127 @@ pub fn invalidate(user: Option<u64>) {
    }
 }
 
-static MOVES: OnceLock<MouseMove> = OnceLock::new();
-static MOVE: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
 static PRESS: RcFnVtbl = RcFnVtbl::zst(on_press as *const c_void);
 
-pub fn install(moves: MouseMove) {
-   let _ = MOVES.set(moves);
+pub fn wanted() -> bool {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let dispatch = crate::gpui_shortcuts::ready();
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let dispatch = false;
+   dispatch
+      && phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MemberName)
+      && modal::hooked()
+      && crate::elements::supported()
+}
+
+// Node SVG leaves have no interactivity or element ID. A temporary tint
+// identifies the leaf until paint, where the renderer has its actual bounds.
+// Only live cache entries own a tag. Restore the plugin color before drawing.
+struct Icon {
+   preview: Weak<VoicePreview>,
+   color:   Option<u32>,
+   window:  usize,
+   bounds:  Option<[f32; 4]>,
+}
+
+thread_local! {
+   static ICONS: RefCell<HashMap<u32, Icon>> = RefCell::default();
+   // A virtual list can discard a row without painting the old location.
+   // Confirm a prospective hit with one fresh render before opening the card.
+   static CANDIDATE: Cell<Option<(usize, u64, [f32; 2])>> = const { Cell::new(None) };
+   static NEXT: Cell<u16> = const { Cell::new(0) };
+}
+
+pub fn marker(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
+   if !wanted() {
+      return None;
+   }
+   register(preview, color)
+}
+
+fn register(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
+   ICONS.with_borrow_mut(|icons| {
+      if icons.len() >= 512 {
+         icons.retain(|_, icon| icon.preview.strong_count() != 0);
+      }
+      // Reuse the tag across repeated renders, including cached GPUI frames.
+      let weak = Arc::downgrade(preview);
+      if let Some((&key, _)) = icons.iter().find(|(_, item)| item.preview.ptr_eq(&weak)) {
+         return Some(key);
+      }
+      if icons.len() >= 8192 {
+         return None;
+      }
+      loop {
+         let tag = NEXT.get();
+         NEXT.set(tag.wrapping_add(1));
+         let key = 0xFDB7_0000 | u32::from(tag);
+         if let std::collections::hash_map::Entry::Vacant(slot) = icons.entry(key) {
+            slot.insert(Icon {
+               preview: weak,
+               color,
+               window: 0,
+               bounds: None,
+            });
+            return Some(key);
+         }
+      }
+   })
+}
+
+pub fn paint(
+   window: usize,
+   [h, s, l, a]: [f32; 4],
+   bounds: impl FnOnce() -> [f32; 4],
+) -> Option<[f32; 4]> {
+   if (a - 253.0 / 255.0).abs() > 0.0001 {
+      return None;
+   }
+   let key = phoenix_themes::Color::from_hsla(phoenix_themes::Hsla { h, s, l, a }).to_argb_u32();
+   let (user, color, rect) = ICONS.with_borrow_mut(|icons| {
+      let icon = icons.get_mut(&key)?;
+      let preview = icon.preview.upgrade()?;
+      let rect = bounds();
+      icon.window = window;
+      icon.bounds = Some(rect);
+      Some((preview.user, icon.color, rect))
+   })?;
+   if let Some((target, member, point)) = CANDIDATE.get()
+      && target == window
+      && member == user
+      && inside(rect, point)
+   {
+      CANDIDATE.set(None);
+      OPEN.set(Some(Open::new(window, user, rect)));
+      modal::refresh_overlays();
+   }
+   if OPEN.get().is_some_and(|open| {
+      open.user == user
+         && open.window == window
+         && open
+            .anchor
+            .iter()
+            .zip(rect)
+            .any(|(x, y)| (x - y).abs() > 0.5)
+   }) {
+      close();
+   }
+   Some(color.map_or_else(
+      || color_to_hsla(sunbird_palette().text_muted, Some(0.85)),
+      gpui::argb_to_hsla,
+   ))
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Open {
+   window: usize,
    user:   u64,
    anchor: [f32; 4],
    at:     [f32; 2],
 }
 
 impl Open {
-   fn new(user: u64, anchor: [f32; 4]) -> Self {
+   fn new(window_id: usize, user: u64, anchor: [f32; 4]) -> Self {
       let [left, top, width, height] = anchor;
       let (window, _) = crate::floating_panels::window_size().unwrap_or((left + width, top));
       let x = (left + width / 2.0 - WIDTH / 2.0).clamp(0.0, (window - WIDTH - 6.0).max(0.0));
@@ -70,12 +179,14 @@ impl Open {
          top + height
       };
       Self {
+         window: window_id,
          user,
          anchor,
          at: [x, y],
       }
    }
 
+   #[cfg(any(x86_desktop, target_os = "macos", test))]
    fn contains(self, x: f32, y: f32) -> bool {
       let [left, top, width, height] = self.anchor;
       let [a, b] = self.at;
@@ -95,82 +206,68 @@ fn preview_for(user: u64) -> Option<(Arc<VoicePreview>, String)> {
       .find_map(|item| Some((item.voice?, item.text.lines().nth(2)?.to_owned())))
 }
 
-fn listen(div: &mut RawDiv, user: u64) -> bool {
-   let (Some(moves), Some(interactivity)) = (MOVES.get(), modal::interactivity(div)) else {
-      return false;
-   };
-   // SAFETY: the div owns this live Interactivity. The mouse-move locator
-   // validates the listener vector's offset against its size.
-   let listeners = unsafe { interactivity.add(moves.listeners) };
-   if !gpui::holds_listeners(listeners) {
-      return false;
-   }
-   // SAFETY: the checked vector takes Discord's own push. MOVE is zero-sized,
-   // so its nonzero user ID is never dereferenced or freed.
-   unsafe {
-      gpui::push_listener(
-         moves.push,
-         listeners.cast(),
-         user as *mut u8,
-         &raw const MOVE,
-      );
-   }
-   true
+fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
+   (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
 }
 
-pub fn attach(div: &mut RawDiv, user: u64) -> bool {
-   modal::hooked() && listen(div, user)
+fn close() {
+   CANDIDATE.set(None);
+   if OPEN.take().is_some() {
+      VISIBLE.store(0, Ordering::Relaxed);
+      modal::refresh_overlays();
+   }
 }
 
-unsafe fn on_move(
-   data: *const u8,
-   event: *const u8,
-   phase: u8,
-   hitbox: *const u8,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = std::panic::catch_unwind(|| {
-      let Some(moves) = MOVES.get().filter(|_| phase == modal::PHASE_CAPTURE) else {
-         return;
-      };
-      let user = data as u64;
-      // SAFETY: GPUI passes the live event and Hitbox, with position and
-      // bounds at the offsets decoded for this build.
-      let ([x, y], bounds) = unsafe {
-         (
-            event
-               .add(moves.position)
-               .cast::<[f32; 2]>()
-               .read_unaligned(),
-            hitbox
-               .add(moves.hitbox_bounds)
-               .cast::<[f32; 4]>()
-               .read_unaligned(),
-         )
-      };
-      let [left, top, w, h] = bounds;
-      let inside = (left..=left + w).contains(&x) && (top..=top + h).contains(&y);
-      let hovered = inside && modal::hovered(hitbox.cast(), window);
-      let before = OPEN.get();
-      if hovered && user != u64::MAX {
-         if !before.is_some_and(|old| {
-            old.user == user
-               && old
-                  .anchor
-                  .iter()
-                  .zip(bounds)
-                  .all(|(a, b)| (a - b).abs() < 0.5)
-         }) {
-            OPEN.set(Some(Open::new(user, bounds)));
+/// # Safety
+/// The live GPUI `PlatformInput` before dispatch transfers ownership to
+/// Discord.
+#[cfg(any(x86_desktop, target_os = "macos", test))]
+pub unsafe fn input(window: *mut c_void, event: *const u8) {
+   if event.is_null() {
+      return;
+   }
+   let window = window as usize;
+   // SAFETY: the event starts with a u32 PlatformInput tag.
+   let tag = unsafe { event.cast::<u32>().read_unaligned() };
+   if tag == POINTER_INPUT.scroll {
+      close();
+      ICONS.with_borrow_mut(|icons| {
+         for icon in icons.values_mut().filter(|icon| icon.window == window) {
+            icon.bounds = None;
          }
-      } else if before.is_some_and(|old| !old.contains(x, y)) {
-         OPEN.set(None);
+      });
+   } else if tag == POINTER_INPUT.moved {
+      // SAFETY: the moved variant stores two pixel coordinates at
+      // move_position.
+      let [x, y] = unsafe {
+         event
+            .add(POINTER_INPUT.move_position)
+            .cast::<[f32; 2]>()
+            .read_unaligned()
+      };
+      if OPEN
+         .get()
+         .is_some_and(|open| open.window == window && open.contains(x, y))
+      {
+         return;
       }
-      if before != OPEN.get() {
-         modal::refresh_overlays();
+      let hit = ICONS.with_borrow(|icons| {
+         icons.values().find_map(|icon| {
+            if icon.window != window || !inside(icon.bounds?, [x, y]) {
+               return None;
+            }
+            Some(icon.preview.upgrade()?.user)
+         })
+      });
+      let previous = CANDIDATE.get();
+      close();
+      if let Some(user) = hit {
+         CANDIDATE.set(Some((window, user, [x, y])));
+         if !previous.is_some_and(|(w, u, _)| w == window && u == user) {
+            crate::members::Place::Members.redraw();
+         }
       }
-   });
+   }
 }
 
 fn link(card: &VoicePreview) -> String {
@@ -182,18 +279,21 @@ fn link(card: &VoicePreview) -> String {
 
 unsafe fn on_press(
    data: *const u8,
-   _event: *mut u8,
+   event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_BUBBLE
+         || !crate::double_click::primary_press(event.cast())
+         || !modal::hovered(hitbox, window)
+      {
          return;
       }
-      let Some(open) = OPEN.take() else { return };
-      modal::refresh_overlays();
+      let Some(open) = OPEN.get() else { return };
+      close();
       let Some((preview, _)) = preview_for(open.user) else {
          return;
       };
@@ -221,10 +321,12 @@ fn avatar(user: u64, hash: Option<&str>) -> String {
 }
 
 pub fn build() -> Option<RawDiv> {
-   VISIBLE.store(0, Ordering::Relaxed);
    let open = OPEN.get()?;
+   VISIBLE.store(open.user, Ordering::Relaxed);
    let Some((preview, label)) = preview_for(open.user) else {
-      OPEN.set(None);
+      if !crate::members::MEMBERS.pending(open.user) {
+         close();
+      }
       return None;
    };
    let pal = sunbird_palette();
@@ -243,7 +345,6 @@ pub fn build() -> Option<RawDiv> {
       s.solid_background(color_to_hsla(pal.bg_surface, None));
    });
    modal::swallow_presses(&mut card);
-   listen(&mut card, u64::MAX);
    card = gpui::push_div(
       card,
       gpui::text_line("In Voice Chat", text, 13.0, Some(700.0))?,
@@ -256,11 +357,10 @@ pub fn build() -> Option<RawDiv> {
       s.lengths(&s.at.corner_radii, gpui_px(4.0));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
    });
-   gpui::hover_background(
-      &mut channel,
-      "sunbird-voice-channel",
-      color_to_hsla(pal.accent, Some(0.5)),
-   );
+   #[cfg(x86_desktop)]
+   gpui::hover_style(&mut channel, "sunbird-voice-channel", |s| {
+      s.solid_background(color_to_hsla(pal.accent, Some(0.5)));
+   });
    modal::listen_mouse_down(&mut channel, preview.channel as *mut u8, &PRESS);
    card = gpui::push_div(card, channel);
    let mut people = gpui::h_row(3.0, false)?;
@@ -280,7 +380,6 @@ pub fn build() -> Option<RawDiv> {
       };
       people = gpui::push_div(people, gpui::text_line(&rest, text, 12.0, None)?);
    }
-   VISIBLE.store(open.user, Ordering::Relaxed);
    Some(gpui::push_div(card, people))
 }
 
@@ -292,6 +391,40 @@ mod tests {
       avatar,
       link,
    };
+
+   #[test]
+   fn node_color_carries_the_member_to_paint_until_eviction() {
+      let card = std::sync::Arc::new(VoicePreview {
+         user:         9,
+         guild:        Some(22),
+         channel:      41,
+         participants: Vec::new(),
+         total:        1,
+      });
+      let color = 0xFFF2_3F43;
+      let key = super::register(&card, Some(color)).unwrap();
+      let rgba = crate::accessories::argb_to_rgba(key);
+      let hsla = phoenix_themes::Color::from_rgba_u32(rgba).to_hsla();
+      let marker = [hsla.h, hsla.s, hsla.l, hsla.a];
+      let rect = [110.0, 200.0, 16.0, 16.0];
+      let painted = super::paint(7, marker, || rect).unwrap();
+      assert_eq!(
+         painted.map(f32::to_bits),
+         crate::gpui::argb_to_hsla(color).map(f32::to_bits)
+      );
+      super::ICONS.with_borrow(|icons| {
+         let icon = &icons[&key];
+         assert_eq!(icon.window, 7);
+         assert_eq!(icon.preview.upgrade().unwrap().user, 9);
+         assert!(super::inside(icon.bounds.unwrap(), [115.0, 210.0]));
+      });
+      let event = super::POINTER_INPUT.scroll;
+      // SAFETY: scroll handling reads only the event's tag.
+      unsafe { super::input(7usize as *mut _, std::ptr::from_ref(&event).cast()) };
+      super::ICONS.with_borrow(|icons| assert!(icons[&key].bounds.is_none()));
+      drop(card);
+      assert!(super::paint(7, marker, || rect).is_none());
+   }
 
    #[test]
    fn channel_links_preserve_the_call_context() {
@@ -325,6 +458,7 @@ mod tests {
    #[test]
    fn pointer_can_cross_from_icon_to_card() {
       let open = Open {
+         window: 1,
          user:   1,
          anchor: [100.0, 150.0, 16.0, 16.0],
          at:     [5.0, 52.0],

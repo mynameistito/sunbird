@@ -290,6 +290,9 @@ impl Decorations {
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
+                     if published && self.place == Place::Members {
+                        crate::voice_preview::invalidate(Some(uid));
+                     }
                      if published && drawn {
                         drawn_since_flush += 1;
                         if drawn_since_flush >= FLUSH_EVERY {
@@ -304,6 +307,12 @@ impl Decorations {
                }
             });
          tx
+      })
+   }
+
+   pub fn pending(&self, user: u64) -> bool {
+      self.cache.read().is_ok_and(|map| {
+         matches!(map.get(user), Some(CacheEntry::Pending | CacheEntry::Partial(_)))
       })
    }
 

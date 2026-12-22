@@ -3011,6 +3011,9 @@ fn inline_row_weighted(
       };
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
+         let marker = piece.voice.as_ref().and_then(|voice| {
+            crate::voice_preview::marker(voice, piece.icons.first()?.color)
+         });
          let mut icons = b.h_row_gap(zoomed(2.0), false);
          for icon in &piece.icons {
             let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
@@ -3027,16 +3030,14 @@ fn inline_row_weighted(
                   svg,
                   icon.path(),
                   icon_size,
-                  icon.color.map_or(hsla, argb_to_hsla),
+                  marker.or(icon.color).map_or(hsla, argb_to_hsla),
                )
             });
             b.push_any(&mut icons, &mut element);
          }
          // The row scopes element IDs. Keep changing labels out of the intern
          // table.
-         if let Some(voice) = &piece.voice
-            && crate::voice_preview::attach(&mut icons, voice.user)
-         {
+         if marker.is_some() {
             row = b.push_div(row, icons);
          } else if let Some((run, label)) = tooltip {
             let id = format!("sunbird-name-{run}-{index}");

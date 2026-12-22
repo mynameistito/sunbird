@@ -464,7 +464,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
       (picture, ending(Target::Image) || graying() || lens),
-      (svg, ending(Target::Icon)),
+      (svg, ending(Target::Icon) || crate::voice_preview::wanted()),
       // The server row turns its markers there.
       (quad, ending(Target::Box) || lens || row),
    ]
@@ -640,8 +640,8 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
-   /// Whether the image hook is needed for grayscale or the lens.
-   images:     (bool, bool),
+   /// Image and SVG hooks for grayscale, the lens and voice previews.
+   images:     (bool, bool, bool),
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -696,7 +696,7 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting() || crate::edits::clicking();
-      let images = (graying(), lensing());
+      let images = (graying(), lensing(), crate::voice_preview::wanted());
       let images_changed = std::mem::replace(&mut self.images, images) != images;
       let padding = padding();
       let padded = std::mem::replace(&mut self.padding, padding) != padding;

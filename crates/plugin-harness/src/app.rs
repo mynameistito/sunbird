@@ -2315,6 +2315,21 @@ impl App {
       phoenix_runtime::wasm_decorate(spot, id)
    }
 
+   /// How often the plugin asked the client to redraw this decoration.
+   #[must_use]
+   pub fn redraws(&self, spot: Decoration, id: u64) -> usize {
+      let target = format!(" {spot:?} priority=");
+      let item = format!(" Some({id})");
+      self
+         .session
+         .trace()
+         .iter()
+         .filter(|line| {
+            line.starts_with("redecorate ") && line.contains(&target) && line.ends_with(&item)
+         })
+         .count()
+   }
+
    /// The requests the plugin sent to Discord's API, in order.
    #[must_use]
    pub fn requests(&self) -> Vec<Api> {

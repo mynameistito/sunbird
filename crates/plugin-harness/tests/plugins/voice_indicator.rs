@@ -162,10 +162,15 @@ scenario!(updates_the_roster_when_someone_moves, |app| {
    assert_eq!(card.guild, None);
    assert_eq!(card.total, 2);
    assert_eq!(card.participants, [(a.id(), None), (b.id(), None)]);
+   let before_a = app.redraws(Decoration::MemberName, a.id());
+   let before_b = app.redraws(Decoration::MemberName, b.id());
+   b.display_name("Robin");
    app.change(Change::Voice {
       user:    b.id(),
       channel: Some(501),
    });
+   assert!(app.redraws(Decoration::MemberName, a.id()) > before_a);
+   assert!(app.redraws(Decoration::MemberName, b.id()) > before_b);
    assert_eq!(beside(app, Decoration::MemberName, a.id()), [
       "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"
    ]);
@@ -174,6 +179,6 @@ scenario!(updates_the_roster_when_someone_moves, |app| {
    assert_eq!(card.channel, 501);
    assert_eq!(card.participants, [(b.id(), None)]);
    assert_eq!(beside(app, Decoration::MemberName, b.id()), [
-      "\u{1F50A}\nIn Voice Chat\nPrivate call\nSam"
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nRobin"
    ]);
 });

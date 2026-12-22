@@ -133,6 +133,25 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
       // SAFETY: the caller's arguments of `paint_image`.
       unsafe { super::gray::paint(stack, x) };
    }
+   if kind == SVG
+      && let Some(found) = FOUND.get()
+   {
+      let subject = found.paints.subject[SVG];
+      if x[subject] != 0 && x[1] != 0 {
+         // SAFETY: Paints::svg takes &Bounds after Window, and the decoded
+         // subject is its &Hsla. Both live until this paint returns.
+         let color = unsafe { (x[subject] as *const Floats).read_unaligned() };
+         // SAFETY: the synchronous callback reads the live SVG bounds above.
+         if let Some(actual) = crate::voice_preview::paint(window, color, || unsafe {
+            (x[1] as *const Floats).read_unaligned()
+         }) {
+            x[subject] = FLOATS.with(|cell| {
+               cell.set(actual);
+               cell.as_ptr() as usize
+            });
+         }
+      }
+   }
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
       return;

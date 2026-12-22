@@ -835,6 +835,9 @@ fn append_drawn(
          _ => {
             after_text = false;
             after_icons = !item.icons.is_empty();
+            let marker = item.voice.as_ref().and_then(|voice| {
+               crate::voice_preview::marker(voice, item.icons.first()?.color)
+            });
             append_icons(
                node,
                nodes.svg_new,
@@ -844,7 +847,7 @@ fn append_drawn(
                item
                   .icons
                   .into_iter()
-                  .map(|icon| (icon.path(), icon.color))
+                  .map(|icon| (icon.path(), marker.or(icon.color)))
                   .collect(),
             )
          },

@@ -313,41 +313,31 @@ fn unavailable(json: &Value) -> bool {
 /// Resolve only active calls, off the render path. Cache keys are padded
 /// snowflakes.
 async fn refresh() {
-   let (changed, missing) = STATE.with_borrow_mut(|state| {
+   let (changed, requested) = STATE.with_borrow_mut(|state| {
       let changed = std::mem::take(&mut state.changed);
       if !state.desktop || changed.is_empty() {
          return (changed, Vec::new());
       }
       state.refresh_members(&changed);
       let mut active = HashSet::new();
-      let mut missing = HashSet::new();
+      let mut requested = HashSet::new();
       for (&user, call) in &state.calls {
          active.extend([user, call.channel]);
          active.extend(call.guild);
 
          if changed.contains(&call.channel) {
-            for id in [Some(user), Some(call.channel), call.guild]
-               .into_iter()
-               .flatten()
-            {
-               if !state.names.contains_key(&id) {
-                  missing.insert((
-                     id,
-                     if id == call.channel {
-                        call.guild.unwrap_or(0)
-                     } else {
-                        0
-                     },
-                  ));
-               }
+            requested.insert((user, 0));
+            requested.insert((call.channel, call.guild.unwrap_or(0)));
+            if let Some(guild) = call.guild {
+               requested.insert((guild, 0));
             }
          }
       }
       state.avatars.retain(|id, _| active.contains(id));
       state.names.retain(|id, _| active.contains(id));
-      (changed, missing.into_iter().collect::<Vec<_>>())
+      (changed, requested.into_iter().collect::<Vec<_>>())
    });
-   for batch in missing.chunks(100) {
+   for batch in requested.chunks(100) {
       let keys = batch
          .iter()
          .map(|(id, _)| format!("'{id:020}'"))
@@ -377,6 +367,8 @@ async fn refresh() {
             {
                if let Cell::Text(hash) = avatar {
                   state.avatars.insert(id, hash.clone());
+               } else {
+                  state.avatars.remove(&id);
                }
                state.names.insert(
                   id,
@@ -392,7 +384,7 @@ async fn refresh() {
          }
       });
    }
-   if !missing.is_empty() {
+   if !requested.is_empty() {
       STATE.with_borrow(|state| state.refresh_members(&changed));
    }
 }
@@ -402,7 +394,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.0",
+   version: "0.3.1",
    min_sunbird: "2026.12.22.0202",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,

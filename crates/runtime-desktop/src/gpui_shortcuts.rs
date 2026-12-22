@@ -118,6 +118,8 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    {
       return result;
    }
+   // SAFETY: dispatch owns this live PlatformInput until the original takes it.
+   unsafe { crate::voice_preview::input(window, event) };
    let mut copy = false;
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    // SAFETY: the event this call owns.
