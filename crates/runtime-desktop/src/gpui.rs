@@ -2993,6 +2993,21 @@ pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0
 }
 
+// Only the first SVG can consume the one-shot path probe. An image
+// bypasses the SVG builder entirely, including its validation callback.
+fn render_icon<T>(
+   image: Option<T>,
+   glyph: usize,
+   alias: impl FnOnce() -> Option<std::borrow::Cow<'static, str>>,
+   svg: impl FnOnce(Option<&str>) -> T,
+) -> (T, bool) {
+   if let Some(image) = image {
+      return (image, false);
+   }
+   let marker = (glyph == 0).then(alias).flatten();
+   (svg(marker.as_deref()), marker.is_some())
+}
+
 /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
 /// gaps follow Discord's zoom.
 fn inline_row_weighted(
@@ -3012,9 +3027,7 @@ fn inline_row_weighted(
       };
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
-         let marker = piece.voice.as_ref().and_then(|voice| {
-            crate::voice_preview::GPUI.path(voice, None, piece.icons.first()?.path())
-         });
+         let mut anchored = false;
          let mut icons = b.h_row_gap(zoomed(2.0), false);
          for (glyph, icon) in piece.icons.iter().enumerate() {
             let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
@@ -3022,23 +3035,29 @@ fn inline_row_weighted(
                .uri
                .as_deref()
                .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
-            let mut element = image.unwrap_or_else(|| {
-               if icon.frames.len() > 1 {
-                  DREW_ANIMATED.set(true);
-               }
-               svg_icon(
-                  b,
-                  svg,
-                  marker.as_deref().filter(|_| glyph == 0).unwrap_or_else(|| icon.path()),
-                  icon_size,
-                  icon.color.map_or(hsla, argb_to_hsla),
-               )
-            });
+            let (mut element, marked) = render_icon(
+               image,
+               glyph,
+               || crate::voice_preview::GPUI.path(piece.voice.as_ref()?, None, icon.path()),
+               |marker| {
+                  if icon.frames.len() > 1 {
+                     DREW_ANIMATED.set(true);
+                  }
+                  svg_icon(
+                     b,
+                     svg,
+                     marker.unwrap_or_else(|| icon.path()),
+                     icon_size,
+                     icon.color.map_or(hsla, argb_to_hsla),
+                  )
+               },
+            );
+            anchored |= marked;
             b.push_any(&mut icons, &mut element);
          }
          // The row scopes element IDs. Keep changing labels out of the intern
          // table.
-         if marker.is_some() {
+         if anchored {
             row = b.push_div(row, icons);
          } else if let Some((run, label)) = tooltip {
             let id = format!("sunbird-name-{run}-{index}");
@@ -3346,6 +3365,17 @@ mod tests {
       assert!(installed.ready_for(&update));
       update.loader = Some("2".to_owned());
       assert!(!installed.ready_for(&update));
+   }
+
+   #[test]
+   fn an_image_leaves_the_first_svg_probe_available() {
+      let mut probe = Some(std::borrow::Cow::Borrowed("speaker"));
+      let mut draw = |image, index| {
+         super::render_icon(image, index, || probe.take(), |path| path == Some("speaker"))
+      };
+      assert_eq!(draw(Some(true), 0), (true, false));
+      assert_eq!(draw(None, 1), (false, false));
+      assert_eq!(draw(None, 0), (true, true));
    }
 
    #[cfg(x86_desktop)]

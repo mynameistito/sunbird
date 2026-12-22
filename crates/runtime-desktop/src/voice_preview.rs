@@ -125,17 +125,19 @@ pub fn asset(path: &str) -> Option<&'static str> {
 // the process lifetime. Only pass temporary strings once the builder has
 // demonstrably copied the entire alias into an inline SmolStr.
 pub struct Paths {
-   probe:  OnceLock<String>,
-   inline: OnceLock<bool>,
+   feature: &'static str,
+   probe:   OnceLock<String>,
+   inline:  OnceLock<bool>,
 }
 
-pub static NODE: Paths = Paths::new();
-pub static GPUI: Paths = Paths::new();
+pub static NODE: Paths = Paths::new("voice_preview_node");
+pub static GPUI: Paths = Paths::new("voice_preview_gpui");
 
 impl Paths {
-   const fn new() -> Self {
+   const fn new(feature: &'static str) -> Self {
       Self {
-         probe:  OnceLock::new(),
+         feature,
+         probe: OnceLock::new(),
          inline: OnceLock::new(),
       }
    }
@@ -170,7 +172,16 @@ impl Paths {
             .windows(24)
             .any(|s| s[0] == 23 && &s[1..] == path.as_bytes())
       });
-      let _ = self.inline.set(copied);
+      if self.inline.set(copied).is_ok() && !copied {
+         crate::health::record(
+            self.feature,
+            crate::health::Kind::Feature,
+            Err(
+               "SVG builder did not copy the path inline, voice previews disabled for this builder"
+                  .to_owned(),
+            ),
+         );
+      }
    }
 }
 
@@ -315,6 +326,7 @@ impl Open {
 
 thread_local! {
    static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
+   static LINK: Cell<Option<Destination>> = const { Cell::new(None) };
 }
 
 pub enum Snapshot {
@@ -336,6 +348,7 @@ fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
 }
 
 fn close() {
+   LINK.set(None);
    CANDIDATE.set(None);
    if OPEN.take().is_some() {
       VISIBLE.store(0, Ordering::Relaxed);
@@ -404,6 +417,40 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
    }
 }
 
+// Listener data is one machine word. Bind it to the whole displayed
+// route and retire the token when the card closes or changes destination.
+#[derive(Clone, Copy)]
+struct Destination {
+   token:   u64,
+   guild:   Option<u64>,
+   channel: u64,
+}
+
+impl Destination {
+   fn matches(self, card: &VoicePreview) -> bool {
+      self.guild == card.guild && self.channel == card.channel
+   }
+
+   fn bind(card: &VoicePreview) -> u64 {
+      if let Some(current) = LINK.get().filter(|dest| dest.matches(card)) {
+         return current.token;
+      }
+      let token = tick();
+      LINK.set(Some(Self {
+         token,
+         guild: card.guild,
+         channel: card.channel,
+      }));
+      token
+   }
+
+   fn accepts(token: u64, card: &VoicePreview) -> bool {
+      LINK
+         .get()
+         .is_some_and(|dest| dest.token == token && dest.matches(card))
+   }
+}
+
 fn link(card: &VoicePreview) -> String {
    let guild = card
       .guild
@@ -427,13 +474,13 @@ unsafe fn on_press(
          return;
       }
       let Some(open) = OPEN.get() else { return };
-      close();
       let Snapshot::Ready(preview) = preview_for(open) else {
          return;
       };
-      if preview.channel != data as u64 {
+      if !Destination::accepts(data as u64, &preview) {
          return;
       }
+      close();
       let url = link(&preview);
       // SAFETY: this callback runs during the live App's input dispatch.
       unsafe { modal::stop_propagation(app) };
@@ -497,7 +544,7 @@ pub fn build() -> Option<RawDiv> {
    gpui::hover_style(&mut channel, "sunbird-voice-channel", |s| {
       s.solid_background(color_to_hsla(pal.accent, Some(0.5)));
    });
-   modal::listen_mouse_down(&mut channel, preview.channel as *mut u8, &PRESS);
+   modal::listen_mouse_down(&mut channel, Destination::bind(&preview) as *mut u8, &PRESS);
    card = gpui::push_div(card, channel);
    let mut people = gpui::h_row(3.0, false)?;
    let mut drawn = 0;
@@ -532,7 +579,7 @@ mod tests {
    fn temporary_paths_require_an_inline_copy() {
       let alias = "sv/00010000000000000001";
       for copied in [false, true] {
-         let builder = super::Paths::new();
+         let builder = super::Paths::new("voice_preview_test");
          builder.probe.set(alias.to_owned()).unwrap();
          let mut buffer = [0u8; 64];
          buffer[8] = if copied { 23 } else { 24 };
@@ -615,8 +662,18 @@ mod tests {
          total:        1,
       };
       assert_eq!(link(&card), "discord://-/channels/22/41");
+      let token = super::Destination::bind(&card);
+      assert!(super::Destination::accepts(token, &card));
+      card.guild = Some(23);
+      assert!(!super::Destination::accepts(token, &card));
       card.guild = None;
+      assert!(!super::Destination::accepts(token, &card));
+      let dm = super::Destination::bind(&card);
+      assert!(!super::Destination::accepts(token, &card));
+      assert!(super::Destination::accepts(dm, &card));
       assert_eq!(link(&card), "discord://-/channels/@me/41");
+      super::close();
+      assert!(!super::Destination::accepts(dm, &card));
    }
 
    #[test]
