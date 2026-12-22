@@ -155,6 +155,14 @@ impl State {
       }
    }
 
+   fn retry_channels(&mut self, generation: u64, channels: impl IntoIterator<Item = u64>) {
+      self.changed.extend(channels);
+      if !self.changed.is_empty() && self.retry.is_none() {
+         self.retry = Some(generation);
+         defer(Hook::Retry.into(), generation);
+      }
+   }
+
    fn invalidate(&self, user: Option<u64>) {
       for decorator in [&self.members, &self.headers].into_iter().flatten() {
          decorator.invalidate(user);
@@ -428,22 +436,24 @@ async fn refresh() {
          // into one timer, retired by a new refresh or account switch.
          STATE.with_borrow_mut(|state| {
             if batch.iter().any(|(id, _)| state.latest.get(id) == Some(&generation)) {
-               state.changed.extend(changed.iter().copied());
-               if state.retry.is_none() {
-                  state.retry = Some(generation);
-                  defer(Hook::Retry.into(), generation);
-               }
+               state.retry_channels(generation, changed.iter().copied());
             }
          });
          continue;
       };
       STATE.with_borrow_mut(|state| {
+         // A successful SELECT can precede the cache write. Only require
+         // user rows, since DMs and unnamed channels need not have names.
+         let mut missing = batch.iter().filter_map(|&(id, _)| {
+            (state.calls.contains_key(&id) && state.latest.get(&id) == Some(&generation)).then_some(id)
+         }).collect::<HashSet<_>>();
          for row in rows.rows {
             if let [Cell::Text(key), Cell::Text(name), avatar] = row.as_slice()
                && let Ok(id) = key.parse()
                && state.latest.get(&id) == Some(&generation)
                && !name.trim().is_empty()
             {
+               missing.remove(&id);
                if let Cell::Text(hash) = avatar {
                   state.avatars.insert(id, hash.clone());
                } else {
@@ -461,6 +471,10 @@ async fn refresh() {
                   renamed.insert(id);
                }
             }
+         }
+         if !missing.is_empty() {
+            let channels = missing.iter().map(|id| state.calls[id].channel).collect::<Vec<_>>();
+            state.retry_channels(generation, channels);
          }
       });
    }
@@ -483,7 +497,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.9",
+   version: "0.3.10",
    min_sunbird: "2026.12.22.0613",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
@@ -619,8 +633,7 @@ impl Plugin for VoiceIndicator {
             }
          }
          let tooltip = if state.desktop {
-            let label = state.tooltip(call)?;
-            (tag == Hook::MemberList).then_some(label)
+            state.tooltip(call).filter(|_| tag == Hook::MemberList)
          } else {
             None
          };

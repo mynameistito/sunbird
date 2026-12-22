@@ -155,12 +155,25 @@ pub enum Side {
    End,
 }
 
+fn strip_voice_details(text: &mut String) {
+   if let Some(end) = text.find('\n') {
+      text.truncate(end);
+      text.push_str("\nIn Voice Chat");
+   }
+}
+
 impl RenderedAccessory {
    /// What a wasm decorator drew, with its icons registered for drawing.
    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
+      let mut text = rendered.text();
+      // Native tooltips retain their text even after the account changes.
+      // Only the interactive card can validate the account at hover time.
+      if rendered.voice.is_some() {
+         strip_voice_details(&mut text);
+      }
       Self {
          priority: rendered.priority,
-         text: rendered.text(),
+         text,
          voice: rendered.voice.clone(),
          color: rendered.color(),
          tint: rendered.tint,
@@ -1267,6 +1280,16 @@ unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn retained_voice_tooltips_do_not_contain_account_details() {
+      let mut text = "🔊\nIn Voice Chat\nserver › channel\nAlex".to_owned();
+      super::strip_voice_details(&mut text);
+      assert_eq!(text, "🔊\nIn Voice Chat");
+      let mut header = "🔇".to_owned();
+      super::strip_voice_details(&mut header);
+      assert_eq!(header, "🔇");
+   }
 
    #[test]
    fn argb_to_rgba_preserves_channels_and_alpha() {

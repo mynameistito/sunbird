@@ -192,10 +192,18 @@ scenario!(rejects_a_switch_during_preview_publication, |app| {
       channel: Some(500),
    });
    assert_eq!(app.decorations(Decoration::MemberName, user)[0].voice.as_ref().unwrap().account, 1);
-   app.switch_after_front_read(42);
-   // Inspect the first draw itself, before a second draw can clear the old state.
-   let drawn = phoenix_runtime::wasm_decorate(Decoration::MemberName, user);
-   assert_eq!(drawn, [] as [Rendered; 0]);
+   for spot in [Decoration::MemberName, Decoration::AuthorName] {
+      app.accounts(1, false);
+      app.switch_after_front_read(42);
+      // A rejection during publication leaves only the original glyph.
+      let drawn = phoenix_runtime::wasm_decorate(spot, user);
+      assert_eq!(drawn.len(), 1);
+      assert_eq!(drawn[0].text(), SPEAKER);
+      assert_eq!(drawn[0].pieces[0].icons.len(), 1);
+      assert!(drawn[0].voice.is_none());
+   }
+   // Once the switch is visible at render entry even the old icon is gone.
+   assert_eq!(app.decorations(Decoration::MemberName, user), [] as [Rendered; 0]);
 });
 
 scenario!(unattributed_reconnect_retires_only_server_calls, |app| {
@@ -305,6 +313,26 @@ scenario!(does_not_enrich_from_another_accounts_cache, |app| {
    let drawn = app.decorations(Decoration::MemberName, user.id());
    assert_eq!(drawn[0].text(), format!("{SPEAKER}\nIn Voice Chat\nPrivate call\n1 participant"));
    assert_eq!(drawn[0].voice.as_ref().unwrap().participants, [(user.id(), None)]);
+});
+
+scenario!(retries_a_successful_lookup_when_a_user_row_arrives_late, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let next = app.user().id() + 1;
+   let before = app.query_count();
+   app.change(Change::Voice {
+      user: next,
+      channel: Some(500),
+   });
+   assert_eq!(app.query_count(), before + 1);
+   let late = app.user();
+   assert_eq!(late.id(), next);
+   late.display_name("Alex");
+   app.wait_until("automatic retry for a late user row", |app| app.query_count() >= before + 2);
+   assert_eq!(beside(app, Decoration::MemberName, next), [
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"
+   ]);
 });
 
 scenario!(retries_a_busy_cache_without_another_voice_event, |app| {

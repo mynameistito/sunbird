@@ -535,10 +535,11 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
 // destination. Resolve just the hovered card, never on the render thread.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Details {
-   name:      String,
-   server:    Option<String>,
-   icon:      Option<String>,
-   portraits: HashMap<u64, String>,
+   missing_users: bool,
+   name:          String,
+   server:        Option<String>,
+   icon:          Option<String>,
+   portraits:     HashMap<u64, String>,
 }
 
 struct ChannelLabel {
@@ -610,7 +611,7 @@ impl ChannelLabel {
                let Some(active) = pending.upgrade() else {
                   break;
                };
-               let named = !details.name.is_empty();
+               let complete = !details.name.is_empty() && !details.missing_users;
                let mut current = active
                   .details
                   .lock()
@@ -620,7 +621,7 @@ impl ChannelLabel {
                   drop(current);
                   modal::refresh_overlays();
                }
-               if named {
+               if complete {
                   break;
                }
             }
@@ -647,7 +648,7 @@ const DETAILS_SQL: &str = r"
           json_extract(CAST(g.v AS TEXT), '$.properties.icon') AS icon,
           ids.value AS user_id,
           json_extract(CAST(u.v AS TEXT), '$.avatar') AS avatar,
-          json_extract(CAST(m.v AS TEXT), '$.avatar') AS member_avatar
+          json_extract(CAST(m.v AS TEXT), '$.avatar') AS member_avatar, u.k AS cached_user
    FROM json_each(?3) ids
    LEFT JOIN channels c ON c.k = ?1
    LEFT JOIN guilds g ON g.k = ?2
@@ -693,18 +694,22 @@ fn details_from_rows(guild: Option<u64>, rows: &phoenix_runtime::store::Rows) ->
          .filter(|s| !s.is_empty())
    };
    let mut data = Details {
-      name:      text("channel").unwrap_or_default(),
-      server:    text("guild"),
-      icon:      guild.zip(text("icon")).and_then(|(id, hash)| {
+      missing_users: false,
+      name:          text("channel").unwrap_or_default(),
+      server:        text("guild"),
+      icon:          guild.zip(text("icon")).and_then(|(id, hash)| {
          valid_hash(&hash)
             .then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=32"))
       }),
-      portraits: HashMap::new(),
+      portraits:     HashMap::new(),
    };
    for row in &rows.rows {
-      let [_, _, _, user, global, member] = row.as_slice() else {
+      let [_, _, _, user, global, member, cached_user] = row.as_slice() else {
          continue;
       };
+      // A null avatar on an existing user is a real default picture.
+      // A missing user row may still be arriving from the gateway.
+      data.missing_users |= cached_user.text().is_none();
       let Some(id) = user.text().and_then(|s| s.parse::<u64>().ok()) else {
          continue;
       };
@@ -1031,6 +1036,35 @@ mod tests {
    }
 
    #[test]
+   fn named_channel_waits_for_missing_users_but_accepts_default_avatars() {
+      use std::sync::{
+         Arc,
+         mpsc,
+      };
+      let card = speaker();
+      let label = Arc::new(super::ChannelLabel {
+         preview: Arc::downgrade(&card),
+         details: std::sync::Mutex::default(),
+      });
+      let (tx, rx) = mpsc::channel();
+      tx.send(Arc::downgrade(&label)).unwrap();
+      let mut tx = Some(tx);
+      let mut attempts = 0;
+      super::ChannelLabel::run(&rx, |_| {
+         attempts += 1;
+         if attempts == 2 {
+            drop(tx.take());
+         }
+         Some(super::Details {
+            name: "General".to_owned(),
+            missing_users: attempts == 1,
+            ..super::Details::default()
+         })
+      });
+      assert_eq!(attempts, 2);
+   }
+
+   #[test]
    fn visible_channel_recovers_after_three_misses_without_another_hover() {
       use std::sync::{
          Arc,
@@ -1218,6 +1252,7 @@ mod tests {
             Cell::Text(id.into()),
             Cell::Text(hash.into()),
             member,
+            Cell::Text(id.into()),
          ]
       };
       let rows = Rows {
@@ -1228,6 +1263,7 @@ mod tests {
             "user_id",
             "avatar",
             "member_avatar",
+            "cached_user",
          ]
          .map(str::to_owned)
          .to_vec(),
@@ -1238,6 +1274,7 @@ mod tests {
          ],
       };
       let details = super::details_from_rows(Some(22), &rows);
+      assert!(!details.missing_users);
       assert_eq!(details.name, "general");
       assert_eq!(
          details.server.as_deref(),
