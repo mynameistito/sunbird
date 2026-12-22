@@ -1,4 +1,4 @@
-use phoenix_runtime::Decoration;
+use phoenix_runtime::{Decoration, Rendered};
 use plugin_harness::{
    App,
    Change,
@@ -20,7 +20,7 @@ fn member(app: &App, user: u64, fallback: &str) -> String {
 fn beside(app: &App, spot: Decoration, user: u64) -> Vec<String> {
    app.decorations(spot, user)
       .iter()
-      .map(|drawn| drawn.text())
+      .map(Rendered::text)
       .collect()
 }
 
@@ -181,10 +181,47 @@ scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
    );
 });
 
+scenario!(drops_old_calls_before_drawing_after_an_account_switch, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let user = app.user().id();
+   let other = app.user().id();
+   for member in [user, other] {
+      app.change(Change::Voice {
+         user: member,
+         channel: Some(500),
+      });
+   }
+   let before = app.decorations(Decoration::MemberName, user);
+   assert_eq!(before[0].voice.as_ref().unwrap().total, 2);
+
+   app.accounts(777, true);
+   for spot in [Decoration::MemberName, Decoration::AuthorName] {
+      assert_eq!(app.decorations(spot, user), [] as [Rendered; 0]);
+   }
+
+   // The first event for the new account must survive the reset, without
+   // bringing along anyone else from the previous account's call.
+   app.change(Change::Voice {
+      user,
+      channel: Some(501),
+   });
+   let after = app.decorations(Decoration::MemberName, user);
+   let card = after[0].voice.as_ref().unwrap();
+   assert_eq!((card.channel, card.total), (501, 1));
+   assert_eq!(app.decorations(Decoration::AuthorName, other), [] as [Rendered; 0]);
+});
+
 scenario!(does_not_enrich_from_another_accounts_cache, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
    }
+   let previous = app.user().id();
+   app.change(Change::Voice {
+      user: previous,
+      channel: Some(500),
+   });
    let user = app.user();
    user.display_name("Other account");
    app.accounts(777, true);
@@ -192,6 +229,7 @@ scenario!(does_not_enrich_from_another_accounts_cache, |app| {
       user: user.id(),
       channel: Some(500),
    });
+   assert_eq!(app.decorations(Decoration::MemberName, previous), [] as [Rendered; 0]);
    let drawn = app.decorations(Decoration::MemberName, user.id());
    assert_eq!(drawn[0].text(), format!("{SPEAKER}\nIn Voice Chat\nPrivate call\n1 participant"));
    assert_eq!(drawn[0].voice.as_ref().unwrap().participants, [(user.id(), None)]);

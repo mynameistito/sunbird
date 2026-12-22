@@ -145,7 +145,8 @@ impl State {
          self.names.clear();
          self.avatars.clear();
          self.latest.clear();
-         self.changed.extend(self.calls.values().map(|call| call.channel));
+         self.calls.clear();
+         self.changed.clear();
          self.invalidate(None);
       }
    }
@@ -338,9 +339,7 @@ async fn refresh() {
       STATE.with_borrow_mut(|state| state.changed.clear());
       return;
    }
-   let account = current_user();
-   STATE.with_borrow_mut(|state| state.select_account(account));
-   let Some(account) = account else {
+   let Some(account) = STATE.with_borrow(|state| state.account) else {
       return;
    };
    let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
@@ -465,7 +464,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.5",
+   version: "0.3.6",
    min_sunbird: "2026.12.22.0508",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
@@ -511,12 +510,19 @@ impl Plugin for VoiceIndicator {
 
    async fn account_switched(user: u64) {
       STATE.with_borrow_mut(|state| state.select_account(Some(user)));
-      refresh().await;
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
       STATE.with_borrow_mut(|state| {
+         // The first event can beat the switch notification. Reset before
+         // reading it so the new account keeps its first voice update.
+         if state.desktop {
+            state.select_account(current_user());
+            if state.account.is_none() {
+               return;
+            }
+         }
          match tag {
             Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => state.read(&json, None),
             Hook::Supplemental => {
@@ -564,8 +570,16 @@ impl Plugin for VoiceIndicator {
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let (call, tooltip) = STATE.with_borrow(|state| {
+      let (call, tooltip) = STATE.with_borrow_mut(|state| {
          let call = *state.calls.get(&id)?;
+         // A retained row can draw before the account callback arrives.
+         if state.desktop {
+            let account = current_user();
+            if state.account != account {
+               state.select_account(account);
+               return None;
+            }
+         }
          let tooltip = state
             .desktop
             .then(|| state.tooltip(call))
