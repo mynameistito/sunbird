@@ -174,23 +174,33 @@ fn identify_store(store: usize, json: &str) {
 
 /// Snapshot registry ownership before queuing a plugin callback. A later
 /// READY must not lend its account to an earlier event.
-pub(crate) fn store_owner(store: Option<usize>) -> Option<u64> {
+fn store_owner(store: Option<usize>) -> Option<u64> {
    let address = store?;
    let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
    stores.iter().find(|entry| entry.0 == address)?.1
 }
 
-pub(crate) fn source_account(store: Option<usize>, owner: Option<u64>) -> Option<u64> {
-   if owner.is_some() {
-      return owner;
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+   Owner(u64),
+   Foreground(Option<u64>),
+}
+
+impl Source {
+   pub fn capture(store: Option<usize>) -> Self {
+      store_owner(store).map_or_else(|| Self::Foreground(crate::account::foreground_user()), Self::Owner)
    }
-   // Defer the single-client check until requested. If the store has
-   // since acquired an identity, its old event remains unattributed.
-   if store_owner(store).is_some() {
-      return None;
+
+   pub fn account(self, store: Option<usize>) -> Option<u64> {
+      match self {
+         Self::Owner(user) => Some(user),
+         // A later READY or switch cannot identify an earlier event.
+         Self::Foreground(Some(user)) if store_owner(store).is_none()
+            && crate::account::foreground_user() == Some(user)
+            && crate::platform()?.only_account(user) => Some(user),
+         Self::Foreground(_) => None,
+      }
    }
-   let front = crate::account::current_user()?;
-   crate::platform()?.only_account(front).then_some(front)
 }
 
 pub(crate) fn handling_store() -> Option<usize> {
@@ -1342,10 +1352,10 @@ mod tests {
       let address = usize::MAX;
       let store = Some(address);
       super::identify_store(address, r#"{"user":{"id":"1"}}"#);
-      let owner = super::store_owner(store);
+      let source = super::Source::capture(store);
       super::identify_store(address, r#"{"user":{"id":"42"}}"#);
-      assert_eq!(super::source_account(store, owner), Some(1));
-      assert_eq!(super::source_account(store, None), None);
+      assert_eq!(source.account(store), Some(1));
+      assert_eq!(super::Source::Foreground(Some(1)).account(store), None);
       assert_eq!(super::store_owner(store), Some(42));
    }
 

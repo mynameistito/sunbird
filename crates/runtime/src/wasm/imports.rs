@@ -954,7 +954,7 @@ impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
 
 pub struct Payload {
    store: Option<usize>,
-   owner: Option<u64>,
+   source: crate::gateway::Source,
    lease: Lease,
    name:  String,
 }
@@ -962,7 +962,7 @@ pub struct Payload {
 impl gateway::HostPayload for Guest {
    fn source_account(&mut self, payload: Resource<Payload>) -> Option<u64> {
       let payload = self.table.get(&payload).ok()?;
-      crate::gateway::source_account(payload.store, payload.owner)
+      payload.source.account(payload.store)
    }
 
    fn event(&mut self, payload: Resource<Payload>) -> String {
@@ -1121,7 +1121,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
    let mut current = Doc::shared(parsed);
    let mut accepted = None::<String>;
    let store = crate::gateway::handling_store();
-   let source = crate::gateway::store_owner(store);
+   let source = crate::gateway::Source::capture(store);
    let mut vouched = Vouched::default();
    let mut edited = false;
    for (session, tag) in hooks {
@@ -1145,7 +1145,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
                lease: lease.clone(),
                name:  name.to_owned(),
                store,
-               owner: source,
+               source,
             })
          })?;
          let borrowed = Resource::new_borrow(payload.rep());
@@ -1262,7 +1262,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
       Doc::shared(parsed)
    };
    let store = crate::gateway::handling_store();
-   let source = crate::gateway::store_owner(store);
+   let source = crate::gateway::Source::capture(store);
    let hooks = hooks_for(event, false, &lock(&current).parsed);
    for (session, tag) in hooks {
       let Some(session) = session.upgrade() else {
@@ -1280,7 +1280,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
                   lease: lease.clone(),
                   name,
                   store,
-                  owner: source,
+                  source,
                })
             })?;
             let borrowed = Resource::new_borrow(payload.rep());

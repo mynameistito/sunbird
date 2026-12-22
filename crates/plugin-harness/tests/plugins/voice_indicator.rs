@@ -190,6 +190,14 @@ scenario!(ignores_background_voice_and_delayed_switches, |app| {
       return;
    }
    let user = app.user().id();
+   // The foreground changes between dispatch and the queued callback.
+   // A single client at callback time cannot identify the earlier frame.
+   app.switch_after_front_read(42);
+   app.change(Change::Voice {
+      user,
+      channel: Some(498),
+   });
+   assert_eq!(app.decorations(Decoration::MemberName, user), [] as [Rendered; 0]);
    app.accounts(1, true);
    app.change(Change::Voice {
       user,
