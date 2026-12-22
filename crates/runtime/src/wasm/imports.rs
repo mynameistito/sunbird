@@ -3701,7 +3701,7 @@ impl ui::Host for Guest {
       {
          return false;
       }
-      participants.truncate(4);
+      participants.truncate(8);
       self.voice_preview = Some(crate::VoicePreview {
          account,
          source: self.plugin.name.clone(),

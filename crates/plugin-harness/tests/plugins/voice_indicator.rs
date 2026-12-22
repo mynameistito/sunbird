@@ -328,6 +328,23 @@ scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
    ]);
 });
 
+scenario!(shows_eight_portraits_before_counting_overflow, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let users = std::array::from_fn::<_, 9, _>(|_| app.user().id());
+   for user in users {
+      app.change(Change::Voice {
+         user,
+         channel: Some(500),
+      });
+   }
+   let drawn = app.decorations(Decoration::MemberName, users[0]);
+   let card = drawn[0].voice.as_ref().unwrap();
+   assert_eq!(card.participants.len(), 8);
+   assert_eq!(card.total, 9);
+});
+
 scenario!(updates_the_roster_when_someone_moves, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;

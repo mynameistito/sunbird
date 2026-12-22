@@ -38,8 +38,8 @@ use crate::{
    modal,
 };
 
-const WIDTH: f32 = 252.0;
-const HEIGHT: f32 = 98.0;
+const WIDTH: f32 = 234.0;
+const HEIGHT: f32 = 94.0;
 // Decoration invalidation can run on a worker. Only the UI thread owns
 // geometry.
 static VISIBLE: AtomicU64 = AtomicU64::new(0);
@@ -533,13 +533,21 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
 
 // The decorator supplies the route, but only the host can name a clickable
 // destination. Resolve just the hovered card, never on the render thread.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Details {
+   name:      String,
+   server:    Option<String>,
+   icon:      Option<String>,
+   portraits: HashMap<u64, String>,
+}
+
 struct ChannelLabel {
    preview: Weak<VoicePreview>,
-   name:    OnceLock<String>,
+   details: std::sync::Mutex<Details>,
 }
 
 impl ChannelLabel {
-   fn display(card: &Arc<VoicePreview>) -> String {
+   fn display(card: &Arc<VoicePreview>) -> Details {
       let label = LABEL.with_borrow_mut(|slot| {
          let preview = Arc::downgrade(card);
          if let Some(label) = slot.as_ref().filter(|label| label.preview.ptr_eq(&preview)) {
@@ -547,19 +555,25 @@ impl ChannelLabel {
          }
          let label = Arc::new(Self {
             preview,
-            name: OnceLock::new(),
+            details: std::sync::Mutex::default(),
          });
          *slot = Self::request(Arc::downgrade(&label)).then(|| label.clone());
          label
       });
-      label.name.get().cloned().unwrap_or_else(|| {
+      let mut details = label
+         .details
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+         .clone();
+      if details.name.is_empty() {
          let kind = if card.guild.is_some() {
             "Channel"
          } else {
             "DM"
          };
-         format!("{kind} {}", card.channel)
-      })
+         details.name = format!("{kind} {}", card.channel);
+      }
+      details
    }
 
    fn request(label: Weak<Self>) -> bool {
@@ -571,7 +585,7 @@ impl ChannelLabel {
       let (tx, rx) = mpsc::channel::<Weak<Self>>();
       if let Err(err) = std::thread::Builder::new()
          .name("voice-label".to_owned())
-         .spawn(move || Self::run(&rx, channel_name))
+         .spawn(move || Self::run(&rx, channel_details))
       {
          log::warn!("voice label worker: {err}");
          return false;
@@ -581,7 +595,7 @@ impl ChannelLabel {
 
    fn run(
       rx: &std::sync::mpsc::Receiver<Weak<Self>>,
-      mut lookup: impl FnMut(&VoicePreview) -> Option<String>,
+      mut lookup: impl FnMut(&VoicePreview) -> Option<Details>,
    ) {
       use std::{
          sync::mpsc::RecvTimeoutError,
@@ -592,12 +606,23 @@ impl ChannelLabel {
       while let Ok(mut pending) = rx.recv() {
          let mut delays = DELAYS.into_iter();
          while let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade()) {
-            if let Some(name) = lookup(&card) {
-               if let Some(active) = pending.upgrade() {
-                  let _ = active.name.set(name);
+            if let Some(details) = lookup(&card) {
+               let Some(active) = pending.upgrade() else {
+                  break;
+               };
+               let named = !details.name.is_empty();
+               let mut current = active
+                  .details
+                  .lock()
+                  .unwrap_or_else(std::sync::PoisonError::into_inner);
+               if *current != details {
+                  *current = details;
+                  drop(current);
                   modal::refresh_overlays();
                }
-               break;
+               if named {
+                  break;
+               }
             }
             // Keep retrying a visible card at most once per five seconds
             // after the initial burst. A new hover interrupts the wait.
@@ -616,7 +641,20 @@ impl ChannelLabel {
    }
 }
 
-fn channel_name(card: &VoicePreview) -> Option<String> {
+const DETAILS_SQL: &str = r"
+   SELECT json_extract(CAST(c.v AS TEXT), '$.name') AS channel,
+          json_extract(CAST(g.v AS TEXT), '$.properties.name') AS guild,
+          json_extract(CAST(g.v AS TEXT), '$.properties.icon') AS icon,
+          ids.value AS user_id,
+          json_extract(CAST(u.v AS TEXT), '$.avatar') AS avatar,
+          json_extract(CAST(m.v AS TEXT), '$.avatar') AS member_avatar
+   FROM json_each(?3) ids
+   LEFT JOIN channels c ON c.k = ?1
+   LEFT JOIN guilds g ON g.k = ?2
+   LEFT JOIN users u ON u.k = ids.value
+   LEFT JOIN members m ON m.k = ?2 || ':' || ids.value";
+
+fn channel_details(card: &VoicePreview) -> Option<Details> {
    use phoenix_runtime::store;
    let files = phoenix_runtime::state()?.files_dir();
    let account = card.account.to_string();
@@ -626,32 +664,62 @@ fn channel_name(card: &VoicePreview) -> Option<String> {
    let db = files.join("store").join(&account).join("cache.sqlite");
    let guild = format!("{:020}", card.guild.unwrap_or(0));
    let key = format!("{guild}:{:020}", card.channel);
-   let rows = store::query(
-      &db,
-      "SELECT json_extract(CAST(c.v AS TEXT), '$.name') AS channel, json_extract(CAST(g.v AS \
-       TEXT), '$.properties.name') AS guild FROM channels c LEFT JOIN guilds g ON g.k = ?2 WHERE \
-       c.k = ?1",
-      &[key, guild],
-   )
+   let mut users = card
+      .participants
+      .iter()
+      .map(|(id, _)| format!("{id:020}"))
+      .collect::<Vec<_>>();
+   if users.is_empty() {
+      users.push(format!("{:020}", card.user));
+   }
+   let rows = store::query(&db, DETAILS_SQL, &[
+      key,
+      guild,
+      serde_json::to_string(&users).ok()?,
+   ])
    .ok()?;
    if store::front_account(&files).as_ref() != Some(&account) {
       return None;
    }
-   let name = rows
-      .first("channel")?
-      .text()?
-      .split_whitespace()
-      .collect::<Vec<_>>()
-      .join(" ");
-   if name.is_empty() {
-      return None;
+   Some(details_from_rows(card.guild, &rows))
+}
+
+fn details_from_rows(guild: Option<u64>, rows: &phoenix_runtime::store::Rows) -> Details {
+   let text = |column| {
+      rows
+         .first(column)?
+         .text()
+         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+         .filter(|s| !s.is_empty())
+   };
+   let mut data = Details {
+      name:      text("channel").unwrap_or_default(),
+      server:    text("guild"),
+      icon:      guild.zip(text("icon")).and_then(|(id, hash)| {
+         valid_hash(&hash)
+            .then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=32"))
+      }),
+      portraits: HashMap::new(),
+   };
+   for row in &rows.rows {
+      let [_, _, _, user, global, member] = row.as_slice() else {
+         continue;
+      };
+      let Some(id) = user.text().and_then(|s| s.parse::<u64>().ok()) else {
+         continue;
+      };
+      if let Some((server, hash)) = guild.zip(member.text().filter(|hash| valid_hash(hash))) {
+         data.portraits.insert(
+            id,
+            format!(
+               "https://cdn.discordapp.com/guilds/{server}/users/{id}/avatars/{hash}.png?size=64"
+            ),
+         );
+      } else if let Some(hash) = global.text().filter(|hash| valid_hash(hash)) {
+         data.portraits.insert(id, avatar(id, Some(hash)));
+      }
    }
-   if let Some(server) = rows.first("guild").and_then(store::Cell::text)
-      && server.chars().count() + name.chars().count() <= 26
-   {
-      return Some(format!("{server}  ›  {name}"));
-   }
-   Some(name)
+   data
 }
 
 // Listener data is one machine word. Bind it to the whole displayed
@@ -773,17 +841,115 @@ unsafe fn on_press(
    });
 }
 
+fn valid_hash(hash: &str) -> bool {
+   let hex = hash.strip_prefix("a_").unwrap_or(hash);
+   hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn avatar(user: u64, hash: Option<&str>) -> String {
-   if let Some(hash) = hash {
-      let hex = hash.strip_prefix("a_").unwrap_or(hash);
-      if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-         return format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=64");
-      }
+   if let Some(hash) = hash.filter(|hash| valid_hash(hash)) {
+      return format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=64");
    }
    format!(
       "https://cdn.discordapp.com/embed/avatars/{}.png",
       (user >> 22) % 6
    )
+}
+
+fn speaker_icon(row: &mut RawDiv, size: f32, tint: [f32; 4]) {
+   const SPEAKER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>"#;
+   if let Some(mut icon) =
+      crate::icons::register(SPEAKER).and_then(|path| gpui::svg_any(path, gpui_px(size), tint))
+   {
+      gpui::push_any(row, &mut icon);
+   }
+}
+
+fn breadcrumb(card: &VoicePreview, details: &Details) -> Option<RawDiv> {
+   let wrapper = gpui::h_row(0.0, false)?;
+   let mut link = gpui::h_row(3.0, false)?;
+   let tint = if color_to_hsla(sunbird_palette().bg_surface, None)[2] < 0.5 {
+      gpui::argb_to_hsla(0xFFCD_D4FF)
+   } else {
+      gpui::argb_to_hsla(0xFF38_44A5)
+   };
+   if let Some(url) = &details.icon
+      && let Some(mut icon) = gpui::image_any(url, 14.0, 14.0, 7.0)
+   {
+      gpui::push_any(&mut link, &mut icon);
+   }
+   if let Some(server) = &details.server {
+      let mut guild = gpui::text_line(server, tint, 13.0, Some(600.0))?;
+      gpui::style_div(&mut guild, |s| {
+         s.clip_name_suffix();
+         s.length(s.at.max_size[0], gpui_px(80.0));
+      });
+      link = gpui::push_div(link, guild);
+      link = gpui::push_div(link, gpui::text_line("›", tint, 13.0, Some(700.0))?);
+   }
+   speaker_icon(&mut link, 14.0, tint);
+   let mut name = gpui::text_line(&details.name, tint, 13.0, Some(600.0))?;
+   gpui::style_div(&mut name, |s| {
+      s.clip_name_suffix();
+      s.float(s.at.flex_shrink, 1.0);
+   });
+   link = gpui::push_div(link, name);
+   let pal = sunbird_palette();
+   gpui::style_div(&mut link, |s| {
+      s.length(s.at.max_size[0], gpui_px(WIDTH - 26.0));
+      s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
+      s.solid_background(color_to_hsla(pal.accent, Some(0.25)));
+      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(3.0));
+   });
+   #[cfg(x86_desktop)]
+   gpui::hover_style(&mut link, "sunbird-voice-channel", |s| {
+      s.solid_background(color_to_hsla(pal.accent, Some(0.5)));
+   });
+   modal::listen_mouse_down(&mut link, Destination::bind(card) as *mut u8, &PRESS);
+   Some(gpui::push_div(wrapper, link))
+}
+
+fn participant_row(preview: &VoicePreview, details: &Details) -> Option<RawDiv> {
+   let pal = sunbird_palette();
+   let mut people = gpui::h_row(0.0, false)?;
+   speaker_icon(&mut people, 18.0, color_to_hsla(pal.text_muted, None));
+   let mut drawn = 0;
+   for (user, hash) in &preview.participants {
+      let url = details
+         .portraits
+         .get(user)
+         .cloned()
+         .unwrap_or_else(|| avatar(*user, hash.as_deref()));
+      let Some(mut img) = gpui::image_any(&url, 24.0, 24.0, 12.0) else {
+         continue;
+      };
+      let mut ring = gpui::h_row(0.0, false)?;
+      gpui::style_div(&mut ring, |s| {
+         s.lengths(&s.at.size, gpui_px(26.0));
+         s.lengths(&s.at.padding, gpui_px(1.0));
+         s.lengths(&s.at.corner_radii, gpui_px(13.0));
+         s.solid_background(color_to_hsla(pal.bg_surface, None));
+         s.length(s.at.margin[3], gpui_px(if drawn == 0 { 4.0 } else { -6.0 }));
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      if gpui::push_any(&mut ring, &mut img) {
+         people = gpui::push_div(people, ring);
+         drawn += 1;
+      }
+   }
+   if preview.total > drawn {
+      let rest = if drawn == 0 {
+         format!("  {} in voice", preview.total)
+      } else {
+         format!(" +{}", preview.total - drawn)
+      };
+      people = gpui::push_div(
+         people,
+         gpui::text_line(&rest, color_to_hsla(pal.text, None), 12.0, Some(600.0))?,
+      );
+   }
+   Some(people)
 }
 
 pub fn build() -> Option<RawDiv> {
@@ -799,7 +965,7 @@ pub fn build() -> Option<RawDiv> {
    };
    let pal = sunbird_palette();
    let text = color_to_hsla(pal.text, None);
-   let mut card = gpui::v_stack(5.0)?;
+   let mut card = gpui::v_stack(6.0)?;
    gpui::style_div(&mut card, |s| {
       s.set(s.at.position, gpui::POSITION_ABSOLUTE);
       s.length(s.at.inset[0], gpui_px(open.at[1]));
@@ -807,53 +973,24 @@ pub fn build() -> Option<RawDiv> {
       s.length(s.at.size[0], gpui_px(WIDTH));
       s.length(s.at.size[1], gpui_px(HEIGHT));
       s.lengths(&s.at.padding, gpui_px(10.0));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(12.0));
       s.lengths(&s.at.corner_radii, gpui_px(8.0));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
       s.hsla(s.at.border_color, color_to_hsla(pal.border, None));
       s.solid_background(color_to_hsla(pal.bg_surface, None));
    });
    modal::swallow_presses(&mut card);
-   card = gpui::push_div(
-      card,
-      gpui::text_line(
-         &format!("Voice · {}", preview.source),
-         text,
-         13.0,
-         Some(700.0),
-      )?,
-   );
-   let mut channel = gpui::text_line(&ChannelLabel::display(&preview), text, 13.0, Some(600.0))?;
-   gpui::style_div(&mut channel, |s| {
-      s.clip_name_suffix();
-      s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
-      s.solid_background(color_to_hsla(pal.accent, Some(0.25)));
-      s.lengths(&s.at.corner_radii, gpui_px(4.0));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
-   });
-   #[cfg(x86_desktop)]
-   gpui::hover_style(&mut channel, "sunbird-voice-channel", |s| {
-      s.solid_background(color_to_hsla(pal.accent, Some(0.5)));
-   });
-   modal::listen_mouse_down(&mut channel, Destination::bind(&preview) as *mut u8, &PRESS);
-   card = gpui::push_div(card, channel);
-   let mut people = gpui::h_row(3.0, false)?;
-   let mut drawn = 0;
-   for (user, hash) in &preview.participants {
-      if let Some(mut img) = gpui::image_any(&avatar(*user, hash.as_deref()), 24.0, 24.0, 12.0)
-         && gpui::push_any(&mut people, &mut img)
-      {
-         drawn += 1;
-      }
-   }
-   if preview.total > drawn {
-      let rest = if drawn == 0 {
-         format!("{} in voice", preview.total)
-      } else {
-         format!("+{}", preview.total - drawn)
-      };
-      people = gpui::push_div(people, gpui::text_line(&rest, text, 12.0, None)?);
-   }
-   Some(gpui::push_div(card, people))
+   let heading = if preview.source == "voice-indicator" {
+      "In Voice Chat".to_owned()
+   } else {
+      format!("Voice · {}", preview.source)
+   };
+   let mut title = gpui::text_line(&heading, text, 14.0, Some(700.0))?;
+   gpui::style_div(&mut title, gpui::Style::clip_name_suffix);
+   card = gpui::push_div(card, title);
+   let details = ChannelLabel::display(&preview);
+   card = gpui::push_div(card, breadcrumb(&preview, &details)?);
+   Some(gpui::push_div(card, participant_row(&preview, &details)?))
 }
 
 #[cfg(test)]
@@ -897,13 +1034,12 @@ mod tests {
    fn visible_channel_recovers_after_three_misses_without_another_hover() {
       use std::sync::{
          Arc,
-         OnceLock,
          mpsc,
       };
       let card = speaker();
       let label = Arc::new(super::ChannelLabel {
          preview: Arc::downgrade(&card),
-         name:    OnceLock::new(),
+         details: std::sync::Mutex::default(),
       });
       let (tx, rx) = mpsc::channel();
       tx.send(Arc::downgrade(&label)).unwrap();
@@ -913,11 +1049,14 @@ mod tests {
          attempts += 1;
          if attempts == 4 {
             drop(sender.take());
-            return Some("General".to_owned());
+            return Some(super::Details {
+               name: "General".to_owned(),
+               ..super::Details::default()
+            });
          }
          None
       });
-      assert_eq!(label.name.get().map(String::as_str), Some("General"));
+      assert_eq!(label.details.lock().unwrap().name, "General");
    }
 
    #[test]
@@ -1032,7 +1171,7 @@ mod tests {
       };
       // A decorator's arbitrary label must never become the link text.
       let untrusted = std::sync::Arc::new(card.clone());
-      assert_eq!(super::ChannelLabel::display(&untrusted), "Channel 41");
+      assert_eq!(super::ChannelLabel::display(&untrusted).name, "Channel 41");
       assert_eq!(link(&card), "discord://-/channels/22/41");
       let token = super::Destination::bind(&card);
       assert!(super::Destination::accepts(token, &card));
@@ -1065,6 +1204,61 @@ mod tests {
    }
 
    #[test]
+   fn server_portraits_override_global_pictures_without_hiding_long_server_names() {
+      use phoenix_runtime::store::{
+         Cell,
+         Rows,
+      };
+      let hash = "0123456789abcdef0123456789abcdef";
+      let row = |id: &str, member| {
+         vec![
+            Cell::Text("general".into()),
+            Cell::Text("A long server name that used to disappear".into()),
+            Cell::Text(hash.into()),
+            Cell::Text(id.into()),
+            Cell::Text(hash.into()),
+            member,
+         ]
+      };
+      let rows = Rows {
+         columns: [
+            "channel",
+            "guild",
+            "icon",
+            "user_id",
+            "avatar",
+            "member_avatar",
+         ]
+         .map(str::to_owned)
+         .to_vec(),
+         rows:    vec![
+            row("1", Cell::Text(format!("a_{hash}"))),
+            row("2", Cell::Null),
+            row("3", Cell::Text("../invalid".into())),
+         ],
+      };
+      let details = super::details_from_rows(Some(22), &rows);
+      assert_eq!(details.name, "general");
+      assert_eq!(
+         details.server.as_deref(),
+         Some("A long server name that used to disappear")
+      );
+      assert_eq!(
+         details.icon,
+         Some(format!(
+            "https://cdn.discordapp.com/icons/22/{hash}.png?size=32"
+         ))
+      );
+      assert_eq!(
+         details.portraits[&1],
+         format!("https://cdn.discordapp.com/guilds/22/users/1/avatars/a_{hash}.png?size=64")
+      );
+      for user in [2, 3] {
+         assert_eq!(details.portraits[&user], avatar(user, Some(hash)));
+      }
+   }
+
+   #[test]
    fn only_avatar_hashes_reach_the_cdn_path() {
       let hash = "a_0123456789abcdef0123456789abcdef";
       assert_eq!(
@@ -1081,14 +1275,7 @@ mod tests {
 
    #[test]
    fn pointer_can_cross_from_icon_to_card() {
-      let open = Open {
-         decorator: 12,
-         row:       super::Row::Member,
-         window:    1,
-         user:      1,
-         anchor:    [100.0, 150.0, 16.0, 16.0],
-         at:        [5.0, 52.0],
-      };
+      let open = Open::new(1, 1, 12, super::Row::Member, [100.0, 150.0, 16.0, 16.0]);
       for y in 90u16..=160 {
          assert!(open.contains(108.0, f32::from(y)));
       }

@@ -214,7 +214,7 @@ impl State {
          (name.is_none(), name, *user)
       });
       let count = users.len();
-      users.truncate(4);
+      users.truncate(8);
       let participants = users
          .iter()
          .map(|&user| (user, self.avatars.get(&user).cloned()))
@@ -483,7 +483,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.8",
+   version: "0.3.9",
    min_sunbird: "2026.12.22.0613",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,

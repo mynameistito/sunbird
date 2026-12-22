@@ -365,7 +365,7 @@ interface ui {
    /// DM rows can use native mouse listeners. Static rows need SVG paint support.
    /// The label describes the plugin's preview. Desktop resolves the clickable
    /// name independently from the foreground cache or displays the channel ID.
-   /// Pass the account that produced the roster, up to four user IDs with
+   /// Pass the account that produced the roster, up to eight user IDs with
    /// Discord avatar hashes, and the total including participants omitted.
    /// On rejection (including account changes), discard the tooltip too.
    voice-preview: func(account: snowflake, guild: option<snowflake>, channel: snowflake, label: string,
