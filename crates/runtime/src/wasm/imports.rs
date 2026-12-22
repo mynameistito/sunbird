@@ -959,12 +959,8 @@ pub struct Payload {
 }
 
 impl gateway::HostPayload for Guest {
-   fn has_source_store(&mut self, payload: Resource<Payload>) -> bool {
-      self.table.get(&payload).is_ok_and(|payload| payload.store.is_some())
-   }
-
-   fn foreground_account(&mut self, payload: Resource<Payload>) -> Option<u64> {
-      crate::gateway::foreground_account(self.table.get(&payload).ok()?.store)
+   fn source_account(&mut self, payload: Resource<Payload>) -> Option<u64> {
+      crate::gateway::source_account(self.table.get(&payload).ok()?.store)
    }
 
    fn event(&mut self, payload: Resource<Payload>) -> String {

@@ -202,11 +202,16 @@ scenario!(rejects_a_switch_during_preview_publication, |app| {
       assert_eq!(drawn[0].pieces[0].icons.len(), 1);
       assert!(drawn[0].voice.is_none());
    }
+   let before = app.redraws(Decoration::MemberName, user);
+   app.accounts(1, false);
+   app.wait_until("recheck refused preview", |app| app.redraws(Decoration::MemberName, user) > before);
+   assert_eq!(app.decorations(Decoration::MemberName, user)[0].voice.as_ref().unwrap().account, 1);
+   app.accounts(42, true);
    // Once the switch is visible at render entry even the old icon is gone.
    assert_eq!(app.decorations(Decoration::MemberName, user), [] as [Rendered; 0]);
 });
 
-scenario!(unattributed_reconnect_retires_only_server_calls, |app| {
+scenario!(unattributed_reconnect_preserves_foreground_calls, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
    }
@@ -224,7 +229,7 @@ scenario!(unattributed_reconnect_retires_only_server_calls, |app| {
    app.accounts(1, true);
    let event = phoenix_runtime::gateway::event("READY_SUPPLEMENTAL").unwrap();
    phoenix_runtime::gateway::observe(event, r#"{"guilds":[]}"#);
-   assert_eq!(app.decorations(Decoration::MemberName, member), [] as [Rendered; 0]);
+   assert_eq!(beside(app, Decoration::AuthorName, member), [SPEAKER]);
    assert_eq!(beside(app, Decoration::AuthorName, friend), [SPEAKER]);
 });
 
@@ -253,10 +258,18 @@ scenario!(ignores_background_voice_and_delayed_switches, |app| {
    phoenix_runtime::wasm::host().unwrap().account_switched(42);
    assert_eq!(channel(), 500);
    app.accounts(42, true);
-   app.other_gateway_json(Event::VoiceStateUpdate, &format!(
-      r#"{{"user_id":"{user}","channel_id":"999"}}"#
-   ));
+   let host = phoenix_runtime::wasm::host().unwrap();
+   host.account_switched(42);
    assert_eq!(channel(), 999);
+   app.accounts(1, true);
+   host.account_switched(1);
+   assert_eq!(channel(), 500);
+   app.other_gateway_json(Event::VoiceStateUpdate, &format!(
+      r#"{{"user_id":"{user}","channel_id":null}}"#
+   ));
+   app.accounts(42, true);
+   host.account_switched(42);
+   assert_eq!(app.decorations(Decoration::MemberName, user), [] as [Rendered; 0]);
 });
 
 scenario!(drops_old_calls_before_drawing_after_an_account_switch, |app| {
@@ -329,6 +342,12 @@ scenario!(retries_a_successful_lookup_when_a_user_row_arrives_late, |app| {
    let late = app.user();
    assert_eq!(late.id(), next);
    late.display_name("Alex");
+   // The first timer sees another account without a confirmed switch.
+   // The original account is back by the next tick, with no new event.
+   app.accounts(42, true);
+   app.switch_after_front_read(1);
+   std::thread::sleep(std::time::Duration::from_secs(6));
+   assert_eq!(app.query_count(), before + 1);
    app.wait_until("automatic retry for a late user row", |app| app.query_count() >= before + 2);
    assert_eq!(beside(app, Decoration::MemberName, next), [
       "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"

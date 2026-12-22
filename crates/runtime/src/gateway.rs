@@ -172,14 +172,14 @@ fn identify_store(store: usize, json: &str) {
    }
 }
 
-pub(crate) fn foreground_account(store: Option<usize>) -> Option<u64> {
-   let front = crate::account::current_user()?;
+pub(crate) fn source_account(store: Option<usize>) -> Option<u64> {
    if let Some(address) = store {
       let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some((_, owner)) = stores.iter().find(|entry| entry.0 == address && entry.1.is_some()) {
-         return (*owner == Some(front)).then_some(front);
+         return *owner;
       }
    }
+   let front = crate::account::current_user()?;
    crate::platform()?.only_account(front).then_some(front)
 }
 

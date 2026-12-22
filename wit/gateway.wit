@@ -24,11 +24,9 @@ interface gateway {
    resource payload {
       /// The event's dispatch name, like `MESSAGE_CREATE`.
       event: func() -> string;
-      /// The foreground user only when this event belongs to that account.
+      /// Account owning this event, including background clients.
       /// Unknown sources with parallel clients return none.
-      foreground-account: func() -> option<snowflake>;
-      /// False for session observations that bypass the store registry.
-      has-source-store: func() -> bool;
+      source-account: func() -> option<snowflake>;
       id: func() -> option<snowflake>;
       channel: func() -> option<snowflake>;
       guild: func() -> option<snowflake>;

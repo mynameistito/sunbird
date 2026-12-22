@@ -83,6 +83,8 @@ enum Hook {
    MemberList,
    MessageHeaders,
    Retry,
+   Recheck,
+   Restore,
 }
 
 const RED: u32 = 0xFFF2_3F43;
@@ -121,6 +123,8 @@ struct Call {
 struct State {
    hooks:      Vec<Subscription>,
    calls:      HashMap<u64, Call>,
+   background: HashMap<u64, HashMap<u64, Call>>,
+   refused:    HashSet<(u64, bool)>,
    avatars:    HashMap<u64, String>,
    names:      HashMap<u64, String>,
    changed:    HashSet<u64>,
@@ -142,15 +146,75 @@ fn data_uri(png: &[u8]) -> String {
 }
 
 impl State {
+   fn apply_event(&mut self, tag: Hook, json: &Value) {
+      match tag {
+         Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => self.read(json, None),
+         Hook::Supplemental => {
+            // Every server's calls as of login, so it replaces what a
+            // reconnect missed.
+            self.end(|call| call.guild.is_some());
+            self.read(json, None);
+         },
+         Hook::Passive => {
+            // Voice changes in servers that are not open, as deltas.
+            let Some(guild) = id(json, "guild_id") else {
+               return;
+            };
+            for voice in items(json, "updated_voice_states") {
+               if let Some(user) = id(&voice, "user_id") {
+                  self.track(user, call(&voice, Some(guild)));
+               }
+            }
+            for user in items(json, "removed_voice_states") {
+               if let Some(user) = user.unsigned()
+                  && self
+                     .calls
+                     .get(&user)
+                     .is_some_and(|call| call.guild == Some(guild))
+               {
+                  self.track(user, None);
+               }
+            }
+         },
+         // An outage marks a guild or call unavailable while it goes on.
+         Hook::GuildLeave if !unavailable(json) => {
+            if let Some(guild) = id(json, "id") {
+               self.end(|call| call.guild == Some(guild));
+            }
+         },
+         Hook::CallDelete if !unavailable(json) => {
+            if let Some(channel) = id(json, "channel_id") {
+               self.end(|call| call.channel == channel);
+            }
+         },
+         _ => {},
+      }
+   }
+
    fn select_account(&mut self, account: Option<u64>) {
       if self.account != account {
+         // Keep only raw voice states for inactive clients. Names and
+         // portraits must be looked up again in the selected cache.
+         if let Some(previous) = self.account
+            && !self.calls.is_empty()
+         {
+            self
+               .background
+               .insert(previous, std::mem::take(&mut self.calls));
+         }
          self.account = account;
          self.names.clear();
          self.avatars.clear();
          self.latest.clear();
-         self.calls.clear();
+         self.calls = account
+            .and_then(|id| self.background.remove(&id))
+            .unwrap_or_default();
+         self.refused.clear();
          self.retry = None;
-         self.changed.clear();
+         self.changed = self.calls.values().map(|call| call.channel).collect();
+         if !self.changed.is_empty() {
+            defer(Hook::Restore.into(), self.generation);
+         }
          self.invalidate(None);
       }
    }
@@ -428,14 +492,14 @@ async fn refresh() {
          }
          result = sql_front(account, query.clone(), Vec::new()).await;
       }
-      if current_user() != Some(account) {
-         return;
-      }
-      let Ok(rows) = result else {
+      let Some(rows) = result.ok().filter(|_| current_user() == Some(account)) else {
          // Cached rows may never render again. Coalesce failed batches
          // into one timer, retired by a new refresh or account switch.
          STATE.with_borrow_mut(|state| {
-            if batch.iter().any(|(id, _)| state.latest.get(id) == Some(&generation)) {
+            if batch
+               .iter()
+               .any(|(id, _)| state.latest.get(id) == Some(&generation))
+            {
                state.retry_channels(generation, changed.iter().copied());
             }
          });
@@ -444,9 +508,13 @@ async fn refresh() {
       STATE.with_borrow_mut(|state| {
          // A successful SELECT can precede the cache write. Only require
          // user rows, since DMs and unnamed channels need not have names.
-         let mut missing = batch.iter().filter_map(|&(id, _)| {
-            (state.calls.contains_key(&id) && state.latest.get(&id) == Some(&generation)).then_some(id)
-         }).collect::<HashSet<_>>();
+         let mut missing = batch
+            .iter()
+            .filter_map(|&(id, _)| {
+               (state.calls.contains_key(&id) && state.latest.get(&id) == Some(&generation))
+                  .then_some(id)
+            })
+            .collect::<HashSet<_>>();
          for row in rows.rows {
             if let [Cell::Text(key), Cell::Text(name), avatar] = row.as_slice()
                && let Ok(id) = key.parse()
@@ -473,7 +541,10 @@ async fn refresh() {
             }
          }
          if !missing.is_empty() {
-            let channels = missing.iter().map(|id| state.calls[id].channel).collect::<Vec<_>>();
+            let channels = missing
+               .iter()
+               .map(|id| state.calls[id].channel)
+               .collect::<Vec<_>>();
             state.retry_channels(generation, channels);
          }
       });
@@ -497,8 +568,8 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.10",
-   min_sunbird: "2026.12.22.0613",
+   version: "0.3.11",
+   min_sunbird: "2026.12.22.0653",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,
@@ -548,92 +619,96 @@ impl Plugin for VoiceIndicator {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      if STATE.with_borrow(|state| state.desktop) {
-         let Some(account) = payload.foreground_account() else {
-            // An unattributed reconnect snapshot cannot repopulate guild
-            // calls, but the old snapshot is no longer safe to advertise.
-            if tag == Hook::Supplemental && !payload.has_source_store() {
-               STATE.with_borrow_mut(|state| state.end(|call| call.guild.is_some()));
-            }
+      let desktop = STATE.with_borrow(|state| state.desktop);
+      let source = if desktop {
+         // Session snapshots without a store can belong to any connected
+         // client. They cannot replace or clear a particular roster.
+         let Some(owner) = payload.source_account() else {
             return;
          };
-         // The first event can beat the switch notification.
-         STATE.with_borrow_mut(|state| state.select_account(Some(account)));
-      }
+         Some(owner)
+      } else {
+         None
+      };
       let json = payload.json();
-      STATE.with_borrow_mut(|state| {
-         match tag {
-            Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => state.read(&json, None),
-            Hook::Supplemental => {
-               // Every server's calls as of login, so it replaces what a
-               // reconnect missed.
-               state.end(|call| call.guild.is_some());
-               state.read(&json, None);
-            },
-            Hook::Passive => {
-               // Voice changes in servers that are not open, as deltas.
-               let Some(guild) = id(&json, "guild_id") else {
-                  return;
+      let active = STATE.with_borrow_mut(|state| {
+         if let Some(owner) = source {
+            state.select_account(current_user());
+            if state.account != Some(owner) {
+               // No decorators or cache access for background deltas.
+               let mut inactive = State {
+                  calls: state.background.remove(&owner).unwrap_or_default(),
+                  ..State::default()
                };
-               for voice in items(&json, "updated_voice_states") {
-                  if let Some(user) = id(&voice, "user_id") {
-                     state.track(user, call(&voice, Some(guild)));
-                  }
+               inactive.apply_event(tag, &json);
+               if !inactive.calls.is_empty() {
+                  state.background.insert(owner, inactive.calls);
                }
-               for user in items(&json, "removed_voice_states") {
-                  if let Some(user) = user.unsigned()
-                     && state
-                        .calls
-                        .get(&user)
-                        .is_some_and(|call| call.guild == Some(guild))
-                  {
-                     state.track(user, None);
-                  }
-               }
-            },
-            // An outage marks a guild or call unavailable while it goes on.
-            Hook::GuildLeave if !unavailable(&json) => {
-               if let Some(guild) = id(&json, "id") {
-                  state.end(|call| call.guild == Some(guild));
-               }
-            },
-            Hook::CallDelete if !unavailable(&json) => {
-               if let Some(channel) = id(&json, "channel_id") {
-                  state.end(|call| call.channel == channel);
-               }
-            },
-            _ => {},
+               return false;
+            }
          }
+         state.apply_event(tag, &json);
+         true
       });
-      refresh().await;
+      if active {
+         refresh().await;
+      }
    }
 
    async fn deferred(tag: Hook, generation: u64) {
-      if tag != Hook::Retry {
-         return;
-      }
-      sleep(5000).await;
-      let pending = STATE.with_borrow(|state| {
-         state.retry == Some(generation) && state.account == current_user()
-      });
-      if pending {
-         refresh().await;
+      match tag {
+         Hook::Restore if STATE.with_borrow(|state| state.generation == generation) => {
+            refresh().await
+         },
+         Hook::Recheck => {
+            sleep(1500).await;
+            STATE.with_borrow_mut(|state| {
+               for (user, _) in std::mem::take(&mut state.refused) {
+                  state.invalidate(Some(user));
+               }
+            });
+         },
+         Hook::Retry => {
+            loop {
+               sleep(5000).await;
+               if !STATE.with_borrow(|state| state.retry == Some(generation)) {
+                  break;
+               }
+               if STATE.with_borrow(|state| state.account == current_user()) {
+                  refresh().await;
+                  break;
+               }
+            }
+         },
+         _ => {},
       }
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let (call, tooltip) = STATE.with_borrow_mut(|state| {
-         let call = *state.calls.get(&id)?;
          // A retained row can draw before the account callback arrives.
-         if state.desktop {
-            let account = current_user();
-            if state.account != account {
-               state.select_account(account);
-               return None;
-            }
+         if state.desktop
+            && (state.calls.contains_key(&id)
+               || state
+                  .background
+                  .values()
+                  .any(|calls| calls.contains_key(&id)))
+         {
+            state.select_account(current_user());
          }
+         let call = *state.calls.get(&id)?;
          let tooltip = if state.desktop {
-            state.tooltip(call).filter(|_| tag == Hook::MemberList)
+            let label = state.tooltip(call);
+            let key = (id, tag == Hook::MemberList);
+            if label.is_none() {
+               if state.refused.is_empty() {
+                  defer(Hook::Recheck.into(), 0);
+               }
+               state.refused.insert(key);
+            } else {
+               state.refused.remove(&key);
+            }
+            label.filter(|_| tag == Hook::MemberList)
          } else {
             None
          };
