@@ -821,7 +821,7 @@ fn open(target: &str) -> Result<(), Error> {
 
 /// `ShellExecuteW` with COM set up first, as it needs for the shell
 /// extensions it may hand `target` to.
-fn shell_open(target: &str) -> Result<(), Error> {
+pub fn shell_open(target: &str) -> Result<(), Error> {
    /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
    const COINIT: u32 = 0x2 | 0x4;
    // SAFETY: initializes COM for this new thread only, and is undone below
@@ -849,6 +849,18 @@ fn shell_execute(target: &str) -> Result<(), Error> {
          SW_SHOWNORMAL,
       )
    };
+   shell_result(result)
+}
+
+#[test]
+fn shell_launch_errors_reach_the_worker() {
+   for code in [0, 2, 5, 31, 32] {
+      assert!(shell_result(code).is_err());
+   }
+   assert!(shell_result(33).is_ok());
+}
+
+fn shell_result(result: isize) -> Result<(), Error> {
    if result <= 32 {
       return Err(Error::Platform {
          message: format!("ShellExecuteW failed with code {result}"),

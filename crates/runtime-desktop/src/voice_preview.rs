@@ -481,6 +481,7 @@ unsafe fn on_press(
    window: *const c_void,
    app: *mut u8,
 ) {
+   const FAILURE: &str = "Could not open the voice channel.";
    let _ = std::panic::catch_unwind(|| {
       if phase != modal::PHASE_BUBBLE
          || !crate::double_click::primary_press(event.cast())
@@ -499,15 +500,21 @@ unsafe fn on_press(
       let url = link(&preview);
       // SAFETY: this callback runs during the live App's input dispatch.
       unsafe { modal::stop_propagation(app) };
-      std::thread::spawn(move || {
+      let launch = move || {
          #[cfg(windows)]
          let current: Option<Opener> = Some(crate::open_in_phoenix);
          #[cfg(not(windows))]
          let current = None;
-         if open_channel(&url, current, crate::open_url).is_err() {
-            phoenix_ui_desktop::toast("Could not open the voice channel.");
+         let registered = |target: &str| {
+            phoenix_ui_desktop::open_url_on_worker(target).map_err(|_| crate::UiRefusal::Failed)
+         };
+         if open_channel(&url, current, registered).is_err() {
+            phoenix_ui_desktop::toast(FAILURE);
          }
-      });
+      };
+      if std::thread::Builder::new().spawn(launch).is_err() {
+         phoenix_ui_desktop::toast(FAILURE);
+      }
    });
 }
 

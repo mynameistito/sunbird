@@ -518,14 +518,30 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
    Some((name, bytes))
 }
 
-/// Opens `url` in the system's default browser / handler.
-pub fn open_url(url: &str) -> Result<(), Error> {
+fn validate_url(url: &str) -> Result<(), Error> {
    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
    {
       return Err(Error::Platform {
          message: format!("refusing to open non-web URL: {url}"),
       });
    }
+   Ok(())
+}
+
+/// Opens `url` in the system's default browser / handler.
+pub fn open_url(url: &str) -> Result<(), Error> {
+   validate_url(url)?;
+   Os::open(url)
+}
+
+/// Opens a URL from an existing background worker. On Windows, return
+/// the result of `ShellExecuteW` itself. Never call this on the UI thread
+/// because the shell may pump messages and re-enter GPUI.
+pub fn open_url_on_worker(url: &str) -> Result<(), Error> {
+   validate_url(url)?;
+   #[cfg(windows)]
+   return windows::shell_open(url);
+   #[cfg(not(windows))]
    Os::open(url)
 }
 
@@ -655,6 +671,8 @@ mod tests {
    fn rejects_unsafe_url_schemes() {
       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
       assert!(open_url("javascript:alert(1)").is_err());
+      assert!(open_url_on_worker("file:///C:/Windows/notepad.exe").is_err());
+      assert!(open_url_on_worker("javascript:alert(1)").is_err());
    }
 
    #[test]
