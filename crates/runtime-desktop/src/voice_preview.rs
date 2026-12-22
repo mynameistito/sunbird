@@ -1,5 +1,6 @@
-//! Interactive voice previews for member-name decorations. The drawing cache
-//! owns each preview. The input dispatcher hit-tests painted speaker bounds.
+//! Interactive voice previews for member names and message headers. The drawing
+//! cache owns each preview. The input dispatcher hit-tests painted speaker
+//! bounds.
 
 use std::{
    cell::{
@@ -57,7 +58,8 @@ pub fn wanted() -> bool {
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let dispatch = false;
    dispatch
-      && phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MemberName)
+      && (phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MemberName)
+         || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::AuthorName))
       && modal::hooked()
       && crate::elements::supported()
 }
@@ -65,18 +67,42 @@ pub fn wanted() -> bool {
 // Node SVG leaves have no interactivity or element ID. A temporary tint
 // identifies the leaf until paint, where the renderer has its actual bounds.
 // Only live cache entries own a tag. Restore the plugin color before drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+   Member,
+   Message(u64),
+}
+
+impl Row {
+   const fn place(self) -> crate::members::Place {
+      match self {
+         Self::Member => crate::members::Place::Members,
+         Self::Message(_) => crate::members::Place::Headers,
+      }
+   }
+}
+
 struct Icon {
+   row:     Row,
    preview: Weak<VoicePreview>,
    color:   Option<u32>,
    window:  usize,
    bounds:  Option<[f32; 4]>,
 }
 
+#[derive(Clone, Copy)]
+struct Candidate {
+   window: usize,
+   user:   u64,
+   row:    Row,
+   point:  [f32; 2],
+}
+
 thread_local! {
    static ICONS: RefCell<HashMap<u32, Icon>> = RefCell::default();
    // A virtual list can discard a row without painting the old location.
    // Confirm a prospective hit with one fresh render before opening the card.
-   static CANDIDATE: Cell<Option<(usize, u64, [f32; 2])>> = const { Cell::new(None) };
+   static CANDIDATE: Cell<Option<Candidate>> = const { Cell::new(None) };
    static NEXT: Cell<u16> = const { Cell::new(0) };
 }
 
@@ -84,17 +110,27 @@ pub fn marker(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
    if !wanted() {
       return None;
    }
-   register(preview, color)
+   register(preview, color, Row::Member)
 }
 
-fn register(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
+pub fn header_marker(preview: &Arc<VoicePreview>, color: Option<u32>, message: u64) -> Option<u32> {
+   if !wanted() {
+      return None;
+   }
+   register(preview, color, Row::Message(message))
+}
+
+fn register(preview: &Arc<VoicePreview>, color: Option<u32>, row: Row) -> Option<u32> {
    ICONS.with_borrow_mut(|icons| {
       if icons.len() >= 512 {
          icons.retain(|_, icon| icon.preview.strong_count() != 0);
       }
       // Reuse the tag across repeated renders, including cached GPUI frames.
       let weak = Arc::downgrade(preview);
-      if let Some((&key, _)) = icons.iter().find(|(_, item)| item.preview.ptr_eq(&weak)) {
+      if let Some((&key, _)) = icons
+         .iter()
+         .find(|(_, item)| item.row == row && item.preview.ptr_eq(&weak))
+      {
          return Some(key);
       }
       if icons.len() >= 8192 {
@@ -106,6 +142,7 @@ fn register(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
          let key = 0xFDB7_0000 | u32::from(tag);
          if let std::collections::hash_map::Entry::Vacant(slot) = icons.entry(key) {
             slot.insert(Icon {
+               row,
                preview: weak,
                color,
                window: 0,
@@ -126,25 +163,27 @@ pub fn paint(
       return None;
    }
    let key = phoenix_themes::Color::from_hsla(phoenix_themes::Hsla { h, s, l, a }).to_argb_u32();
-   let (user, color, rect) = ICONS.with_borrow_mut(|icons| {
+   let (user, color, rect, row) = ICONS.with_borrow_mut(|icons| {
       let icon = icons.get_mut(&key)?;
       let preview = icon.preview.upgrade()?;
       let rect = bounds();
       icon.window = window;
       icon.bounds = Some(rect);
-      Some((preview.user, icon.color, rect))
+      Some((preview.user, icon.color, rect, icon.row))
    })?;
-   if let Some((target, member, point)) = CANDIDATE.get()
-      && target == window
-      && member == user
-      && inside(rect, point)
+   if let Some(hit) = CANDIDATE.get()
+      && hit.window == window
+      && hit.user == user
+      && hit.row == row
+      && inside(rect, hit.point)
    {
       CANDIDATE.set(None);
-      OPEN.set(Some(Open::new(window, user, rect)));
+      OPEN.set(Some(Open::new(window, user, row, rect)));
       modal::refresh_overlays();
    }
    if OPEN.get().is_some_and(|open| {
       open.user == user
+         && open.row == row
          && open.window == window
          && open
             .anchor
@@ -162,6 +201,7 @@ pub fn paint(
 
 #[derive(Clone, Copy, PartialEq)]
 struct Open {
+   row:    Row,
    window: usize,
    user:   u64,
    anchor: [f32; 4],
@@ -169,7 +209,7 @@ struct Open {
 }
 
 impl Open {
-   fn new(window_id: usize, user: u64, anchor: [f32; 4]) -> Self {
+   fn new(window_id: usize, user: u64, row: Row, anchor: [f32; 4]) -> Self {
       let [left, top, width, height] = anchor;
       let (window, _) = crate::floating_panels::window_size().unwrap_or((left + width, top));
       let x = (left + width / 2.0 - WIDTH / 2.0).clamp(0.0, (window - WIDTH - 6.0).max(0.0));
@@ -179,6 +219,7 @@ impl Open {
          top + height
       };
       Self {
+         row,
          window: window_id,
          user,
          anchor,
@@ -199,11 +240,14 @@ thread_local! {
    static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
 }
 
-fn preview_for(user: u64) -> Option<(Arc<VoicePreview>, String)> {
-   crate::members::MEMBERS
-      .lookup(user)?
+fn preview_for(open: Open) -> Option<Arc<VoicePreview>> {
+   open
+      .row
+      .place()
+      .decorations()
+      .lookup(open.user)?
       .into_iter()
-      .find_map(|item| Some((item.voice?, item.text.lines().nth(2)?.to_owned())))
+      .find_map(|item| item.voice)
 }
 
 fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
@@ -256,15 +300,21 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
             if icon.window != window || !inside(icon.bounds?, [x, y]) {
                return None;
             }
-            Some(icon.preview.upgrade()?.user)
+            Some((icon.preview.upgrade()?.user, icon.row))
          })
       });
       let previous = CANDIDATE.get();
       close();
-      if let Some(user) = hit {
-         CANDIDATE.set(Some((window, user, [x, y])));
-         if !previous.is_some_and(|(w, u, _)| w == window && u == user) {
-            crate::members::Place::Members.redraw();
+      if let Some((user, row)) = hit {
+         CANDIDATE.set(Some(Candidate {
+            window,
+            user,
+            row,
+            point: [x, y],
+         }));
+         if !previous.is_some_and(|hit| hit.window == window && hit.user == user && hit.row == row)
+         {
+            row.place().redraw();
          }
       }
    }
@@ -294,7 +344,7 @@ unsafe fn on_press(
       }
       let Some(open) = OPEN.get() else { return };
       close();
-      let Some((preview, _)) = preview_for(open.user) else {
+      let Some(preview) = preview_for(open) else {
          return;
       };
       if preview.channel != data as u64 {
@@ -323,8 +373,8 @@ fn avatar(user: u64, hash: Option<&str>) -> String {
 pub fn build() -> Option<RawDiv> {
    let open = OPEN.get()?;
    VISIBLE.store(open.user, Ordering::Relaxed);
-   let Some((preview, label)) = preview_for(open.user) else {
-      if !crate::members::MEMBERS.pending(open.user) {
+   let Some(preview) = preview_for(open) else {
+      if !open.row.place().decorations().pending(open.user) {
          close();
       }
       return None;
@@ -349,7 +399,7 @@ pub fn build() -> Option<RawDiv> {
       card,
       gpui::text_line("In Voice Chat", text, 13.0, Some(700.0))?,
    );
-   let mut channel = gpui::text_line(&label, text, 13.0, Some(600.0))?;
+   let mut channel = gpui::text_line(&preview.label, text, 13.0, Some(600.0))?;
    gpui::style_div(&mut channel, |s| {
       s.clip_name_suffix();
       s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
@@ -395,6 +445,7 @@ mod tests {
    #[test]
    fn node_color_carries_the_member_to_paint_until_eviction() {
       let card = std::sync::Arc::new(VoicePreview {
+         label:        "General".to_owned(),
          user:         9,
          guild:        Some(22),
          channel:      41,
@@ -402,7 +453,11 @@ mod tests {
          total:        1,
       });
       let color = 0xFFF2_3F43;
-      let key = super::register(&card, Some(color)).unwrap();
+      let key = super::register(&card, Some(color), super::Row::Member).unwrap();
+      let first = super::register(&card, Some(color), super::Row::Message(100)).unwrap();
+      let second = super::register(&card, Some(color), super::Row::Message(101)).unwrap();
+      assert_ne!(first, key);
+      assert_ne!(first, second);
       let rgba = crate::accessories::argb_to_rgba(key);
       let hsla = phoenix_themes::Color::from_rgba_u32(rgba).to_hsla();
       let marker = [hsla.h, hsla.s, hsla.l, hsla.a];
@@ -418,6 +473,27 @@ mod tests {
          assert_eq!(icon.preview.upgrade().unwrap().user, 9);
          assert!(super::inside(icon.bounds.unwrap(), [115.0, 210.0]));
       });
+      let header =
+         phoenix_themes::Color::from_rgba_u32(crate::accessories::argb_to_rgba(first)).to_hsla();
+      let tint = [header.h, header.s, header.l, header.a];
+      let header_rect = [80.0, 80.0, 18.0, 18.0];
+      super::paint(7, tint, || header_rect).unwrap();
+      let mut motion = [0u8; super::POINTER_INPUT.move_position + 8];
+      motion[..4].copy_from_slice(&super::POINTER_INPUT.moved.to_ne_bytes());
+      for coord in motion[super::POINTER_INPUT.move_position..].as_chunks_mut::<4>().0 {
+         coord.copy_from_slice(&90.0f32.to_ne_bytes());
+      }
+      // SAFETY: motion contains the pointer tag and both pixel coordinates.
+      unsafe { super::input(7usize as *mut _, motion.as_ptr()) };
+      super::paint(7, marker, || rect).unwrap();
+      assert!(super::OPEN.get().is_none());
+      super::paint(7, tint, || header_rect).unwrap();
+      assert!(matches!(
+         super::OPEN.get().unwrap().row,
+         super::Row::Message(100)
+      ));
+      super::paint(7, tint, || rect).unwrap();
+      assert!(super::OPEN.get().is_none());
       let event = super::POINTER_INPUT.scroll;
       // SAFETY: scroll handling reads only the event's tag.
       unsafe { super::input(7usize as *mut _, std::ptr::from_ref(&event).cast()) };
@@ -429,6 +505,7 @@ mod tests {
    #[test]
    fn channel_links_preserve_the_call_context() {
       let mut card = VoicePreview {
+         label:        "General".to_owned(),
          user:         8,
          guild:        Some(22),
          channel:      41,
@@ -458,6 +535,7 @@ mod tests {
    #[test]
    fn pointer_can_cross_from_icon_to_card() {
       let open = Open {
+         row:    super::Row::Member,
          window: 1,
          user:   1,
          anchor: [100.0, 150.0, 16.0, 16.0],

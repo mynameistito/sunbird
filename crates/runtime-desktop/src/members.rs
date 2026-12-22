@@ -290,7 +290,7 @@ impl Decorations {
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
-                     if published && self.place == Place::Members {
+                     if published && matches!(self.place, Place::Members | Place::Headers) {
                         crate::voice_preview::invalidate(Some(uid));
                      }
                      if published && drawn {

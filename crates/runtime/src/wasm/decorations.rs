@@ -261,7 +261,8 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
          Decoration::MessageToolbar | Decoration::MessageMedia
       );
    let voice = preview
-      .filter(|card| decoration == Decoration::MemberName && id != 0 && card.channel != 0)
+      .filter(|card| matches!(decoration, Decoration::MemberName | Decoration::AuthorName)
+         && id != 0 && card.channel != 0)
       .map(|mut card| {
          card.user = id;
          std::sync::Arc::new(card)

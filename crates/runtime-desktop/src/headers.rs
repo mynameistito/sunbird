@@ -621,6 +621,16 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    } else {
       Vec::new()
    };
+   // One author can have several visible messages. Give each its own
+   // painted bounds, including the arm64 icon-only header path.
+   for item in &mut drawn {
+      if let Some(voice) = item.voice.take()
+         && let Some(icon) = item.icons.first_mut()
+         && let Some(tag) = crate::voice_preview::header_marker(&voice, icon.color, message_id)
+      {
+         icon.color = Some(tag);
+      }
+   }
    if wasm_in_headers() {
       if !has_header(message_id)
          && let Ok(mut seen) = WITH_HEADER.write()

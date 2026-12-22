@@ -3649,11 +3649,13 @@ impl ui::Host for Guest {
       &mut self,
       guild: Option<u64>,
       channel: u64,
+      label: String,
       mut participants: Vec<(u64, Option<String>)>,
       total: u32,
    ) {
       participants.truncate(4);
       self.voice_preview = Some(crate::VoicePreview {
+         label,
          user: 0,
          guild,
          channel,

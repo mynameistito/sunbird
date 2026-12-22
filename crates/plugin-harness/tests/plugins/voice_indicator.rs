@@ -35,6 +35,13 @@ scenario!(marks_someone_while_they_are_in_voice, |app| {
       app, user, SPEAKER
    )]);
    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+   if !matches!(app.host(), Host::Android | Host::Ios) {
+      let header = app.decorations(Decoration::AuthorName, user);
+      let preview = header[0].voice.as_ref().unwrap();
+      assert_eq!(preview.channel, 500);
+      assert_eq!(preview.label, "Private call");
+      assert!(header[0].pieces[0].icons[0].frames[0].contains("-5 -5 34 34"));
+   }
 
    app.change(Change::Voice {
       user,
@@ -112,12 +119,14 @@ scenario!(keeps_a_place_switched_off_after_a_restart, |app| {
 });
 
 scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
-   let server = app.server().id();
+   let guild = app.server();
+   let channel = guild.channel().id();
+   let server = guild.id();
    let (in_server, in_call) = (app.user().id(), app.user().id());
    app.change(Change::Streaming {
-      user:    in_server,
-      server:  Some(server),
-      channel: 500,
+      user: in_server,
+      server: Some(server),
+      channel,
    });
    app.change(Change::Streaming {
       user:    in_call,
@@ -129,7 +138,10 @@ scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
       let drawn = app.decorations(Decoration::MemberName, in_server);
       let card = drawn[0].voice.as_ref().unwrap();
       assert_eq!(card.guild, Some(server));
-      assert_eq!(card.channel, 500);
+      assert_eq!(card.channel, channel);
+      assert_eq!(card.label, format!("channel-{channel}"));
+      let headers = app.decorations(Decoration::AuthorName, in_server);
+      assert_eq!(headers[0].voice.as_ref().unwrap().label, card.label);
       assert_eq!(card.participants, [(in_server, None)]);
    }
    app.change(Change::Presences);

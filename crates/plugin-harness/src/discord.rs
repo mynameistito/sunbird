@@ -512,6 +512,7 @@ impl Discord {
             channel.last
          };
          rows.push(Row::new(Table::Channels, key, &cache::Channel {
+            name:            server.map(|_| format!("channel-{id}")),
             id:              id.to_string(),
             guild_id:        server.map(|server| server.to_string()),
             nsfw:            false,

@@ -154,7 +154,7 @@ impl State {
    }
 
    fn refresh_members(&self, channels: &HashSet<u64>) {
-      if let Some(members) = &self.members {
+      for members in [&self.members, &self.headers].into_iter().flatten() {
          for (&user, call) in &self.calls {
             if channels.contains(&call.channel) {
                members.invalidate(Some(user));
@@ -164,22 +164,22 @@ impl State {
    }
 
    fn tooltip(&self, call: Call) -> String {
-      let mut label = String::from("In Voice Chat\n");
-      if let Some(server) = call.guild.and_then(|id| self.names.get(&id)) {
-         label.push_str(server);
-         label.push_str("  ›  ");
-      }
       let fallback = if call.guild.is_some() {
          "Voice channel"
       } else {
          "Private call"
       };
-      label.push_str(
-         self
-            .names
-            .get(&call.channel)
-            .map_or(fallback, String::as_str),
-      );
+      let channel = self
+         .names
+         .get(&call.channel)
+         .map_or(fallback, String::as_str);
+      // Keep the channel visible when the server would fill the link.
+      let label = match call.guild.and_then(|id| self.names.get(&id)) {
+         Some(server) if server.chars().count() + channel.chars().count() <= 26 => {
+            format!("{server}  ›  {channel}")
+         },
+         _ => channel.to_owned(),
+      };
       let mut users = self
          .calls
          .iter()
@@ -198,9 +198,11 @@ impl State {
       voice_preview(
          call.guild,
          call.channel,
+         &label,
          &participants,
          u32::try_from(count).unwrap_or(u32::MAX),
       );
+      let mut label = format!("In Voice Chat\n{label}");
       let people = users
          .iter()
          .filter_map(|user| self.names.get(user).map(String::as_str))
@@ -394,7 +396,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.1",
+   version: "0.3.2",
    min_sunbird: "2026.12.22.0202",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
@@ -490,7 +492,10 @@ impl Plugin for VoiceIndicator {
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let (call, tooltip) = STATE.with_borrow(|state| {
          let call = *state.calls.get(&id)?;
-         let tooltip = (state.desktop && tag == Hook::MemberList).then(|| state.tooltip(call));
+         let tooltip = state
+            .desktop
+            .then(|| state.tooltip(call))
+            .filter(|_| tag == Hook::MemberList);
          Some((call, tooltip))
       })?;
       // Discord shows deafened over muted.
@@ -501,12 +506,20 @@ impl Plugin for VoiceIndicator {
       } else {
          (Look::Speaker, None, "\u{1F50A}")
       };
+      // Header leaves get the full name line height. Inset the drawing
+      // without changing that box, so the baseline and hit area stay put.
+      let svg = SVGS[look as usize];
+      let art = if tag == Hook::MessageHeaders {
+         svg.replace("0 0 24 24", "-5 -5 34 34")
+      } else {
+         svg.to_owned()
+      };
       Some(Rendered {
          pieces: vec![Piece {
             text: tooltip.map_or_else(|| text.to_owned(), |label| format!("{text}\n{label}")),
             color,
             icons: vec![Glyph {
-               art: GlyphArt::Svg(SVGS[look as usize].to_owned()),
+               art: GlyphArt::Svg(art),
                color,
                uri: Some(PNGS[look as usize].clone()),
             }],

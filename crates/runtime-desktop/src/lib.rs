@@ -2228,7 +2228,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::ChannelEnd => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
-            if decoration == Decoration::MemberName {
+            if matches!(decoration, Decoration::MemberName | Decoration::AuthorName) {
                voice_preview::invalidate(id);
             }
          }
