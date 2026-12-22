@@ -42,18 +42,31 @@ struct Options {
       default = ""
    )]
    blacklisted_guild_ids: String,
+   #[setting(
+      key = "textOnly",
+      title = "Text-only button",
+      description = "Show the button as plain text, with no background",
+      default = false
+   )]
+   text_only:             bool,
+}
+
+/// Holds the mount too, since dropping it removes the button.
+struct ListButton {
+   node:     Node,
+   _mounted: Mounted,
 }
 
 thread_local! {
-   static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<ListButton>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn look() -> Component {
+fn look(text_only: bool) -> Component {
    Component::Button(Button {
       label:    "Read All".to_owned(),
       icon:     None,
-      style:    ButtonStyle::Secondary,
+      style:    if text_only { ButtonStyle::Ghost } else { ButtonStyle::Secondary },
       active:   false,
       disabled: false,
    })
@@ -65,11 +78,20 @@ fn plural(count: usize, word: &str) -> String {
 }
 
 /// The server, or `None` for a DM, of each channel with messages past its
-/// read state or a mention in it.
-const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c JOIN \
-                      read_states r ON r.k = substr(c.k, -20) WHERE CAST(json_extract(CAST(c.v AS \
-                      TEXT), '$.last_message_id') AS INTEGER) > CAST(json_extract(CAST(r.v AS \
-                      TEXT), '$.ack_message_id') AS INTEGER) OR json_extract(CAST(r.v AS TEXT), \
+/// read state or a mention in it. A channel's cached row can lag its read
+/// state's `last_message_id`, and a channel never opened has no read state, so
+/// it counts from when the account joined its server (a snowflake from
+/// `joined_at_ms`).
+const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c LEFT \
+                      JOIN read_states r ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = \
+                      substr(c.k, 1, 20) WHERE max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(r.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER)), coalesce(CAST(json_extract(CAST(r.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(c.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER))) > \
+                      coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
+                      1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
                       '$.mention_count') > 0";
 
 /// Servers muted until a time still to come, or for good.
@@ -162,14 +184,19 @@ struct ReadAll;
    grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.2.0",
+   version: "1.3.0",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &look())?;
+      let node = Node::create(0, &look(Options::load().text_only))?;
       match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
+         Ok(mounted) => {
+            BUTTON.set(Some(ListButton {
+               node,
+               _mounted: mounted,
+            }));
+         },
          Err(err) => {
             write(
                Level::Info,
@@ -178,6 +205,19 @@ impl Plugin for ReadAll {
          },
       }
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if !matches!(key, OptionsKey::TextOnly) {
+         return;
+      }
+      BUTTON.with_borrow(|button| {
+         if let Some(button) = button
+            && let Err(err) = button.node.update(&look(options.text_only))
+         {
+            write(Level::Warn, &format!("read-all: button style: {}", err.name()));
+         }
+      });
    }
 
    async fn ui_event(_tag: u32, event: ui_handler::Event, _place: sunbird::plugin::types::Place) {

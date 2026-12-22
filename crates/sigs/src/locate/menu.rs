@@ -16,6 +16,7 @@ use crate::{
       Reg,
       Step,
       Value,
+      flow,
    },
 };
 #[cfg(desktop_locators)] use crate::locate::vec_push::VecPush;
@@ -24,7 +25,6 @@ use crate::{
    index::{
       Func,
       flow::{
-         self,
          Regs,
          Val,
       },
@@ -83,11 +83,13 @@ const HEAD: usize = 40;
 /// ```
 ///
 /// arm64 copies through an outlined stub that loads the length before its
-/// `b memcpy`. Every copy must agree.
+/// `b memcpy`. Tags 0 and 1 share this shape, and only tag 1's builders take
+/// no arguments past `self`, as Sunbird's do. Every copy of the layout whose
+/// builders never read one must agree.
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    let sp = ix.isa.sp();
    let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
-   let mut found = ix
+   let shapes = ix
       .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
       .iter()
       .filter_map(|func| {
@@ -102,6 +104,20 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
          })
       })
       .collect::<Vec<_>>();
+   let builders = shapes
+      .into_iter()
+      .filter_map(|(layout, vtable)| Some((layout, takes_context(ix, vtable)?)))
+      .collect::<Vec<_>>();
+   let contextual = builders
+      .iter()
+      .filter(|(_, context)| *context)
+      .map(|(layout, _)| *layout)
+      .collect::<Vec<_>>();
+   let mut found = builders
+      .into_iter()
+      .map(|(layout, _)| layout)
+      .filter(|layout| !contextual.contains(layout))
+      .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
    match found.as_slice() {
@@ -115,12 +131,32 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    }
 }
 
+/// `Fn::call` in an `Rc<dyn Fn>` vtable.
+const CALL: usize = 0x28;
+
+/// Whether the builder whose vtable is `vtable` reads through an argument past
+/// `self` (Discord's `Fn(&mut Window, &mut App)` builders), `None` when it is
+/// no closure vtable.
+fn takes_context(ix: &Index<'_>, vtable: usize) -> Option<bool> {
+   let size = ix.image.read_usize(vtable + 8)?;
+   let align = ix.image.read_usize(vtable + 16)?;
+   let call = ix.image.read_usize(vtable + CALL)?;
+   if size > 0x400 || !align.is_power_of_two() || align > 16 || !ix.image.is_code(call) {
+      return None;
+   }
+   let steps = ix.func(call).ok()?.flat_steps();
+   let this = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
+   Some((this + 1..=this + 2).any(|index| {
+      ix.isa.arg(index).is_some_and(|reg| flow::dereferenced(ix.isa, &steps, reg).is_some())
+   }))
+}
+
 /// What a store wrote, with constants loaded into a register first (arm64
 /// stores them from one) followed through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Word {
    Imm(u64),
-   Addr,
+   Addr(usize),
    Other,
 }
 
@@ -196,9 +232,9 @@ fn trace(head: &[Step]) -> (Vec<Stored>, Vec<Field>) {
                *slot = Word::Imm(value);
             }
          },
-         Op::Addr { reg, .. } => {
+         Op::Addr { reg, target } => {
             if let Some(slot) = regs.get_mut(usize::from(reg)) {
-               *slot = Word::Addr;
+               *slot = Word::Addr(target);
             }
          },
          Op::Offset { base, offset, .. } => fields.push((index, base, offset)),
@@ -208,8 +244,13 @@ fn trace(head: &[Step]) -> (Vec<Stored>, Vec<Field>) {
    (stores, fields)
 }
 
-/// `copied` reads the length an outlined copy stub at its address loads.
-fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Option<SubmenuLayout> {
+/// The layout and the builder's vtable. `copied` reads the length an
+/// outlined copy stub at its address loads.
+fn shape(
+   head: &[Step],
+   sp: Reg,
+   copied: impl Fn(usize) -> Option<u64>,
+) -> Option<(SubmenuLayout, usize)> {
    let (stores, fields) = trace(head);
    let small = |word| matches!(word, Word::Imm(imm) if imm < 0x10);
    let at = |base, offset| {
@@ -222,11 +263,15 @@ fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Optio
       .iter()
       .find(|store| store.offset == 0 && store.base != sp && small(store.word))?;
    let base = tag.base;
-   let builder = stores.iter().find(|store| {
-      store.base == base
-         && store.offset > 0
-         && store.word == Word::Other
-         && at(base, store.offset + 8) == Some(Word::Addr)
+   let (builder, vtable) = stores.iter().find_map(|store| {
+      match at(base, store.offset + 8) {
+         Some(Word::Addr(vtable))
+            if store.base == base && store.offset > 0 && store.word == Word::Other =>
+         {
+            Some((store, vtable))
+         },
+         _ => None,
+      }
    })?;
    let kind = stores
       .iter()
@@ -244,17 +289,18 @@ fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Optio
    let word = |word| {
       match word {
          Word::Imm(imm) => Some(imm),
-         Word::Addr | Word::Other => None,
+         Word::Addr(_) | Word::Other => None,
       }
    };
-   Some(SubmenuLayout {
+   let layout = SubmenuLayout {
       tag:        word(tag.word)?,
       builder:    usize::try_from(builder.offset).ok()?,
       kind:       usize::try_from(kind.offset).ok()?,
       kind_value: word(kind.word)?,
       props:      usize::try_from(props).ok()?,
       props_size: usize::try_from(size?).ok()?,
-   })
+   };
+   Some((layout, vtable))
 }
 
 /// `MenuItem` and its `Action` variant.
@@ -560,6 +606,13 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
       return Err("ISA has no setter argument registers".to_owned());
    };
+   // The message's address goes to the clone after its return slot, which
+   // arm64 passes in `x8`.
+   let by_ref = if ix.isa.arg(0) == Some(ix.isa.sret()) {
+      second
+   } else {
+      first
+   };
    let steps = build.flat_steps();
 
    let head = &steps[..steps.len().min(HEAD)];
@@ -582,7 +635,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
             base,
             offset,
             size: 8,
-         } if reg == (if by_address { second } else { first })
+         } if reg == (if by_address { by_ref } else { first })
             && holds(base)
             && fields.contains(&offset)
             && message.is_none() =>
@@ -640,23 +693,13 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    });
    let with_id = most_common(id_calls, 3).ok_or("MenuItem::with_id not found")?;
    // `with_icon` keeps the icon as a `u16` first thing, from build 101557
-   // after picking the item variant's slot for it.
-   let stores_icon = |callee: usize| {
-      ix.func(callee).is_ok_and(|func| {
-         func.flat_steps().iter().take(16).any(|step| {
-            matches!(step.op, Op::Store {
-               value: Value::Reg(stored),
-               size: 2,
-               ..
-            } if stored == value)
-         })
-      })
-   };
+   // after picking the item variant's slot for it, 17 steps in on macOS
+   // x86-64 behind its frame pointer.
    let icon_calls = calls.iter().filter_map(|&(at, callee)| {
       matches!(regs[at][usize::from(value)], Val::Imm(_)).then_some(callee)
    });
    let mut icon_targets = icon_calls.collect::<Vec<_>>();
-   icon_targets.retain(|&callee| stores_icon(callee));
+   icon_targets.retain(|&callee| ix.func(callee).is_ok_and(|f| stores_value(&f, value, 2)));
    let with_icon = most_common(icon_targets, 2).ok_or("MenuItem::with_icon not found")?;
    let after_icon = calls
       .windows(2)
@@ -665,7 +708,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let vec_push = VecPush::decode(ix, pushed)?;
    let size = vec_push.size();
 
-   let with_color = with_color(ix, &build, &calls, &regs, [with_icon, with_id, pushed], value);
+   let with_color = with_color(ix, [with_icon, with_id, pushed], value);
 
    let mut decoded = Vec::new();
    let mut seen = HashSet::new();
@@ -750,25 +793,31 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    })
 }
 
-/// `MenuItem::with_color`, the small setter called with 2 (danger) within
-/// two calls after `with_icon`, and with nothing else. Up to 2.0.2 the builder
-/// calls it right before the push; 2.0.100825 builds the message's own
-/// actions (Delete Message among them) in a helper the builder calls, and
-/// runs another setter between the two there.
+#[cfg(desktop_locators)]
+fn stores_value(func: &Func<'_>, value: Reg, bytes: u8) -> bool {
+   func.flat_steps().iter().take(24).any(|step| {
+      matches!(step.op, Op::Store {
+         value: Value::Reg(stored), size, ..
+      } if stored == value && size == bytes)
+   })
+}
+
+/// The danger setter takes 2 within two calls of the icon setter. Since
+/// 101652 the message actions are no longer a direct callee of the menu
+/// builder, so look at the callers of the item type's icon setter itself.
 #[cfg(desktop_locators)]
 fn with_color(
    ix: &Index<'_>,
-   build: &Func<'_>,
-   calls: &[(usize, usize)],
-   regs: &[Regs],
    [with_icon, with_id, vec_push]: [usize; 3],
    value: Reg,
 ) -> Option<usize> {
-   // The 2.0.2 setter is 33 bytes, a wrapper around the store.
    const SETTER: usize = 0x80;
    const AFTER: usize = 2;
-   let mut setters = HashMap::<usize, bool>::new();
-   let mut scan = |calls: &[(usize, usize)], regs: &[Regs]| {
+   let mut setters = Vec::new();
+   for caller in ix.func(with_icon).ok()?.flat_callers() {
+      let steps = caller.flat_steps();
+      let calls = call_steps(&steps);
+      let regs = regs_of(ix, &steps);
       for (index, &(_, callee)) in calls.iter().enumerate() {
          if callee != with_icon {
             continue;
@@ -777,41 +826,17 @@ fn with_color(
             if [with_icon, with_id, vec_push].contains(&setter) {
                break;
             }
-            if !ix.func(setter).is_ok_and(|func| func.size() <= SETTER) {
-               continue;
+            if regs[at][usize::from(value)] == Val::Imm(u64::from(ITEM_DANGER))
+               && ix
+                  .func(setter)
+                  .is_ok_and(|f| f.size() <= SETTER && stores_value(&f, value, 1))
+            {
+               setters.push(setter);
             }
-            let danger = regs[at][usize::from(value)] == Val::Imm(2);
-            *setters.entry(setter).or_insert(true) &= danger;
          }
       }
-   };
-   scan(calls, regs);
-   let mut helpers = calls
-      .iter()
-      .map(|&(_, callee)| callee)
-      .filter(|&callee| callee != build.start)
-      .collect::<Vec<_>>();
-   helpers.sort_unstable();
-   helpers.dedup();
-   for helper in helpers {
-      let Ok(func) = ix.func(helper) else {
-         continue;
-      };
-      if !func.calls().contains(&with_icon) {
-         continue;
-      }
-      let steps = func.flat_steps();
-      let regs = regs_of(ix, &steps);
-      scan(&call_steps(&steps), &regs);
    }
-   match setters
-      .into_iter()
-      .filter_map(|(setter, danger)| danger.then_some(setter))
-      .collect::<Vec<_>>()[..]
-   {
-      [only] => Some(only),
-      _ => None,
-   }
+   only(setters, "the menu item color setter").ok()
 }
 
 /// Each call in `steps` with its step index.
@@ -860,22 +885,19 @@ fn moved_clone(
 ) -> Option<(usize, Reg)> {
    const MOVE: usize = 4;
    let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
-   let Val::Stack(slot) = regs[cloned][usize::from(first)] else {
+   let Val::Stack(slot) = regs[cloned][usize::from(ix.isa.sret())] else {
       return None;
    };
    let copy = (cloned + 1..steps.len())
       .find(|&at| flow::calls(&steps[at]) && regs[at][usize::from(second)] == Val::Stack(slot))?;
-   steps[copy.saturating_sub(MOVE)..copy]
-      .iter()
-      .rev()
-      .find_map(|step| {
-         match step.op {
-            Op::Move { dst, src } if dst == first && ix.isa.caller_saved() & 1 << src == 0 => {
-               Some((copy.saturating_sub(MOVE), src))
-            },
-            _ => None,
-         }
-      })
+   (copy.saturating_sub(MOVE)..copy).rev().find_map(|at| {
+      match steps[at].op {
+         Op::Move { dst, src } if dst == first && ix.isa.caller_saved() & 1 << src == 0 => {
+            Some((at, src))
+         },
+         _ => None,
+      }
+   })
 }
 
 /// The argument registers `holds` says carry the value.
@@ -975,8 +997,7 @@ pub struct TargetMenu {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ItemMenu {
    pub size:   usize,
-   /// `fn(&mut Vec<Item>, &Item)`.
-   pub push:   usize,
+   pub push:   VecPush,
    /// `fn(out, id: *const u8, len, label: &Text) -> out`.
    pub new:    usize,
    /// `fn(out: &mut Text, *const u8, len)`, the string type ids and labels
@@ -986,16 +1007,135 @@ pub struct ItemMenu {
    /// `Rc<dyn Fn>` to the click handler.
    pub select: usize,
    pub action_tag: u64,
+   pub style:      ItemStyle,
 }
 
-/// The person, channel and server menus. Each is hooked on its own, since
-/// 101056 rebuilt the server menu on items of another type.
+/// What an [`ItemMenu`] row carries past its label, each `None` on a build
+/// where it does not decode, which leaves that off the plugin rows.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct ItemStyle {
+   /// The first word of a separator.
+   pub separator: Option<u64>,
+   /// The `u16` Mana icon id.
+   pub icon:      Option<usize>,
+   /// The color byte, [`ITEM_DANGER`] for red.
+   pub color:     Option<usize>,
+   pub submenu:   Option<ItemSubmenu>,
+}
+
+/// How an [`ItemMenu`] row opens a submenu.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ItemSubmenu {
+   /// The bool that draws the arrow and opens it.
+   pub flag:  usize,
+   /// `fn(out, handler, &id) -> Vec<Item>`, the `call` of the `Rc<dyn Fn>`
+   /// Discord asks for an open submenu's rows.
+   pub build: usize,
+}
+
+/// The [`ItemStyle::color`] Discord's own Leave Server row has.
+#[cfg(desktop_locators)]
+pub const ITEM_DANGER: u8 = 2;
+
+/// The folder menu, which builds the server menu's items.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct FolderMenu {
+   /// Hands its `Vec` of items back to its caller, as the message menu does,
+   /// so a row can be pushed once it has run.
+   pub build:  usize,
+   /// Which argument after the return slot holds the folder's id.
+   pub id_arg: usize,
+   /// The server menu's, with this menu's own click handler.
+   pub items:  ItemMenu,
+}
+
+/// The person, channel, server and folder menus. Each is hooked on its own,
+/// since 101056 rebuilt the server menu on items of another type.
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TargetMenus {
-   pub user:    Found<TargetMenu>,
-   pub channel: Found<TargetMenu>,
-   pub guild:   Found<TargetMenu>,
+   pub user:     Found<TargetMenu>,
+   pub channel:  Found<TargetMenu>,
+   pub group_dm: Found<TargetMenu>,
+   pub guild:    Found<TargetMenu>,
+   /// `None` on a build from before the folder menu was rebuilt on the
+   /// server menu's items, where it gets no rows.
+   pub folder:   Found<Option<FolderMenu>>,
+}
+
+/// The menu under a server's name, over the channel list. Discord keeps its
+/// rows as a list of kinds, and turns each into an item of the server menu's
+/// type right before it draws them.
+#[cfg(x86_desktop)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ServerDropdown {
+   /// `fn(out: &mut Vec<Item>, cx, guild: u64, kinds: *const Kind, len) ->
+   /// out`.
+   pub items: usize,
+   /// `fn(&self, id: &Text, cx)`, the `call` of the `Rc<dyn Fn>` every
+   /// click goes to.
+   pub click: usize,
+}
+
+/// Finds [`ServerDropdown`], whose items `new` makes, as [`ItemMenu::new`]
+/// does the right-click menu's.
+///
+/// ```text
+/// render -> items -> collect -> extend -> one item: kind's id, new
+/// ```
+#[cfg(x86_desktop)]
+pub fn server_dropdown(ix: &Index<'_>, new: usize) -> Found<ServerDropdown> {
+   /// The calls between `items` and the function that makes one item.
+   const DEEP: usize = 3;
+   let ids = ix
+      .literal(b"invite-to-linked-game-organization")
+      .filter(|func| {
+         func
+            .callers()
+            .iter()
+            .any(|caller| caller.calls().contains(&new))
+      })
+      .one("the server dropdown's row ids")?;
+   let item = ids
+      .callers()
+      .filter(|func| func.calls().contains(&new))
+      .one("the server dropdown's item maker")?
+      .start;
+   let makes_items = |start: usize| {
+      let mut level = vec![start];
+      for _ in 0..DEEP {
+         level = level
+            .into_iter()
+            .filter_map(|start| ix.func(start).ok())
+            .flat_map(|func| func.calls())
+            .collect();
+         if level.contains(&item) {
+            return true;
+         }
+      }
+      false
+   };
+   let mut items = ix
+      .source("channel-list-view/src/server_menu.rs")
+      .iter()
+      .flat_map(Func::calls)
+      .filter(|&callee| makes_items(callee))
+      .collect::<Vec<_>>();
+   items.sort_unstable();
+   items.dedup();
+   let items = only(items, "the server dropdown's items")?;
+   crate::locate::hookable(ix, items)?;
+   Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "server dropdown items", items)?;
+   let click = ix
+      .literal(b"server menu row has no workspace")
+      .one("the server dropdown's click handler")?
+      .start;
+   crate::locate::hookable(ix, click)?;
+   Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "server dropdown click", click)?;
+   Ok(ServerDropdown { items, click })
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1216,23 +1356,133 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
          Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
       }
    };
+   let guild = menu("server", &[
+      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+      b"MOVE_TO_MENU",
+      b"REPORT_SERVER_NO_NAME",
+   ]);
    let menus = TargetMenus {
-      user:    menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
-      channel: menu("channel", &[
+      user:     menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
+      channel:  menu("channel", &[
          b"COLLAPSE_ALL_CATEGORIES",
          b"EDIT_CHANNEL",
          b"COPY_ID_CHANNEL",
       ]),
-      guild:   menu("server", &[
-         b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
-         b"MOVE_TO_MENU",
-         b"REPORT_SERVER_NO_NAME",
+      group_dm: menu("group dm", &[
+         b"EDIT_GDM",
+         b"LEAVE_GROUP_DM",
+         b"COPY_ID_CHANNEL",
       ]),
+      folder: folder_menu(ix, &guild),
+      guild,
    };
-   match (&menus.user, &menus.channel, &menus.guild) {
-      (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
+   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
+      (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
+         Err(format!("{user}; {channel}; {group_dm}; {guild}"))
+      },
       _ => Ok(menus),
    }
+}
+
+/// The dropdown the account panel opens to set a status (Online, Idle, Do
+/// Not Disturb, Invisible).
+///
+/// It is `fn(out, open, id, len, items: &Rc<Vec<MenuItem>>, cx)`, which the
+/// panel calls with the id `account-status` right after it built the
+/// statuses' items, so a row pushed into those items before the call shows
+/// under Invisible.
+///
+/// The help text under Invisible is written some calls below the panel's
+/// builder, so the search climbs from it to the first callers that open the
+/// dropdown.
+#[cfg(desktop_locators)]
+pub fn status_menu(ix: &Index<'_>) -> Found<usize> {
+   /// Steps from the id's load to the call it is passed to.
+   const ID_TO_CALL: usize = 24;
+   /// Calls from the panel down to the text of a status, at most: 4 on
+   /// 2.0.101321, and 6 on 2.0.101652, which lists the statuses in helpers.
+   const PANEL_TO_TEXT: usize = 8;
+   let mut above = ix.literal(b"STATUS_INVISIBLE_HELP_NEW");
+   if above.is_empty() {
+      return Err("no function names the statuses".to_owned());
+   }
+   let ids = ix.text(b"account-status");
+   let mut found = Vec::new();
+   for _ in 0..PANEL_TO_TEXT {
+      above = above.callers();
+      for panel in above.iter() {
+         let steps = panel.flat_steps();
+         for (at, step) in steps.iter().enumerate() {
+            let Op::Addr { target, .. } = step.op else {
+               continue;
+            };
+            if !ids.contains(&target) {
+               continue;
+            }
+            let call = steps[at + 1..]
+               .iter()
+               .take(ID_TO_CALL)
+               .find_map(|step| match step.op {
+                  Op::Call(target) => Some(panel.through_outlined(target).unwrap_or(target)),
+                  _ => None,
+               });
+            found.extend(call);
+         }
+      }
+      if !found.is_empty() {
+         break;
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   let build = one("the status menu builder", &found)?;
+   crate::locate::hookable(ix, build)?;
+   Ok(build)
+}
+
+/// The folder menu, found by the ids of Discord's own rows like the others.
+/// It builds its rows with the server menu's item constructor and returns
+/// them to its caller.
+#[cfg(desktop_locators)]
+fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<FolderMenu>> {
+   const ROW: &[u8] = b"folder-settings";
+   let build = builder_of(ix, "folder", &[
+      b"SERVER_FOLDER_MARK_AS_READ",
+      b"SERVER_FOLDER_SETTINGS",
+      b"DELETE_FOLDER",
+   ])?;
+   let func = ix.func(build)?;
+   let flat = func.flat_steps();
+   // Through 101321 the builder gives its rows no ids.
+   let named = flat.iter().any(|step| {
+      matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, ROW.len()) == Some(ROW))
+   });
+   if !named {
+      return Ok(None);
+   }
+   let items = guild
+      .as_ref()
+      .ok()
+      .and_then(|menu| menu.items)
+      .ok_or("the folder menu builds the server menu's items, which were not found")?;
+   crate::locate::hookable(ix, build)?;
+   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+      return Err("the folder menu takes more than eight arguments".to_owned());
+   }
+   if item_new(ix, &flat, ROW)? != items.new {
+      return Err("the folder menu builds items of another type".to_owned());
+   }
+   let id_arg = id_arg(ix, &flat).ok_or("the folder menu takes no id")?;
+   let (select, action_tag) = item_select(ix, &func)?;
+   Ok(Some(FolderMenu {
+      build,
+      id_arg,
+      items: ItemMenu {
+         select,
+         action_tag,
+         ..items
+      },
+   }))
 }
 
 /// Linux arm64 2498 loads the channel menu's row ids in helpers reached
@@ -1251,24 +1501,13 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
    for callee in func.calls() {
       *counts.entry(callee).or_default() += 1;
    }
-   let push = counts
+   let mut pushes = counts.into_iter().filter(|&(_, count)| count >= 8).collect::<Vec<_>>();
+   pushes.sort_unstable_by_key(|&(callee, count)| (std::cmp::Reverse(count), callee));
+   let push = pushes
       .iter()
-      .filter(|&(_, &count)| count >= 8)
-      .max_by_key(|&(_, &count)| count)
-      .map(|(&push, _)| push)
+      .find_map(|&(callee, _)| item_push(ix, callee))
       .ok_or("the server menu pushes no rows")?;
-   let size = ix
-      .func(push)?
-      .head(MENU_HEAD)
-      .iter()
-      .find_map(|step| {
-         match step.op {
-            Op::Imm { value, .. } => usize::try_from(value).ok(),
-            _ => None,
-         }
-         .filter(|size| (0x100..=layout::SCRATCH_CAP).contains(size))
-      })
-      .ok_or("the server menu's push copies no item size")?;
+   let size = push.size();
    let rows = menu_rows(ix, build, size)?;
    let flat = func.flat_steps();
    let new = item_new(ix, &flat, b"privacy")?;
@@ -1285,6 +1524,7 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
    let id_arg = id_arg(ix, &flat[..flat.len().min(MENU_HEAD)])
       .ok_or_else(|| format!("the server menu {build:#x} takes no id"))?;
    let (select, action_tag) = item_select(ix, &func)?;
+   let style = item_style(ix, &func, &flat, rows, new, size)?;
    Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "server menu item new", new)?;
    Abi::sret(&[Ptr, Scalar]).check(ix, "server menu text", text)?;
    Ok(TargetMenu {
@@ -1298,8 +1538,161 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
          text,
          select,
          action_tag,
+         style,
       }),
    })
+}
+
+/// Where the server menu's rows keep what Discord's own rows set on them.
+///
+/// The rows step drops doubled separators, so the tag is the one it compares
+/// items with. Mute Server's own constructor calls `new` and sets the
+/// submenu flag. The builder colors Leave Server and the rows like it, and the
+/// other menus made of these items give Copy ID its icon.
+#[cfg(desktop_locators)]
+fn item_style(
+   ix: &Index<'_>,
+   build: &Func<'_>,
+   steps: &[Step],
+   rows: usize,
+   new: usize,
+   size: usize,
+) -> Found<ItemStyle> {
+   let tags = ix.func(rows)?.flat_steps().into_iter().filter_map(|step| {
+      match step.op {
+         Op::CmpMem {
+            offset: 0, value, ..
+         } => usize::try_from(value).ok(),
+         _ => None,
+      }
+      .filter(|tag| (1..0x10).contains(tag))
+   });
+   let separator = only(tags.collect(), "the server menu separator")
+      .ok()
+      .and_then(|tag| u64::try_from(tag).ok());
+
+   let flags = item_new(ix, steps, b"mute-guild").and_then(|nested| {
+      Ok(stored_constants(ix, &ix.func(nested)?, nested, 1, size)
+         .into_iter()
+         .filter(|&(_, value)| value == 1)
+         .map(|(at, _)| at)
+         .collect::<Vec<_>>())
+   });
+   let submenu = flags
+      .and_then(|flags| {
+         Ok(ItemSubmenu {
+            flag:  only(flags, "the server menu item submenu flag")?,
+            build: item_submenu(ix, build, rows)?,
+         })
+      })
+      .ok();
+
+   let color = stored_constants(ix, build, new, 1, size)
+      .into_iter()
+      .filter(|&(_, value)| value == u64::from(ITEM_DANGER))
+      .map(|(at, _)| at)
+      .collect();
+
+   let id = icon_names(ix.image)
+      .ok()
+      .and_then(|names| names.binary_search_by(|name| name.as_str().cmp("Id")).ok())
+      .and_then(|id| u64::try_from(id).ok());
+   let icon = id.and_then(|id| {
+      let icons = ix
+         .func(new)
+         .ok()?
+         .callers()
+         .iter()
+         .flat_map(|caller| stored_constants(ix, caller, new, 2, size))
+         .filter(|&(_, value)| value == id)
+         .map(|(at, _)| at)
+         .collect();
+      only(icons, "the server menu item icon").ok()
+   });
+   let color = only(color, "the server menu item color").ok();
+   let overlaps = |at| icon.is_some_and(|start| (start..start + 2).contains(&at));
+
+   Ok(ItemStyle {
+      separator,
+      icon: icon
+         .filter(|_| !color.is_some_and(overlaps) && !submenu.is_some_and(|s| overlaps(s.flag))),
+      color: color.filter(|&at| !overlaps(at) && submenu.is_none_or(|s| s.flag != at)),
+      submenu: submenu.filter(|s| !overlaps(s.flag) && color != Some(s.flag)),
+   })
+}
+
+/// Every constant `func` stores `size` bytes wide into a struct of at most
+/// `limit` bytes, as `(offset, value)`.
+#[cfg(desktop_locators)]
+fn stored_constants(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   new: usize,
+   size: u8,
+   limit: usize,
+) -> Vec<(usize, u64)> {
+   let steps = func.flat_steps();
+   let regs = regs_of(ix, &steps);
+   // Only stores into the result of the most recent item constructor.
+   let out = crate::locate::selectable::holders(ix.isa, &steps, ix.isa.sret());
+   let mut item = None;
+   let constructor = func.start == new;
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         if let Op::Call(callee) = step.op {
+            item = (callee == new).then_some(regs[at][usize::from(ix.isa.sret())]);
+         }
+         let Op::Store {
+            value,
+            base,
+            offset,
+            size: wide,
+         } = step.op
+         else {
+            return None;
+         };
+         let field = usize::try_from(offset).ok().filter(|&field| {
+            wide == size
+               && field >= 8
+               && field
+                  .checked_add(usize::from(wide))
+                  .is_some_and(|end| end <= limit)
+         })?;
+         let dest = regs[at][usize::from(base)];
+         if !(constructor && out[at] & (1 << base) != 0)
+            && (item != Some(dest) || dest == Val::Unknown)
+         {
+            return None;
+         }
+         Some((field, constant(ix, &regs[at], value)?))
+      })
+      .collect()
+}
+
+/// The server menu's push when `callee` is one: `grow_one` where 2.0.101557
+/// inlines it, else a push whose head copies a fixed item size. The builder's
+/// most-called callee there is `_Unwind_Resume`, which neither matches.
+#[cfg(desktop_locators)]
+fn item_push(ix: &Index<'_>, callee: usize) -> Option<VecPush> {
+   let fits = |size: &usize| (0x100..=layout::SCRATCH_CAP).contains(size);
+   if let Ok(VecPush::Inline { grow, size }) = VecPush::decode(ix, callee) {
+      return fits(&size).then_some(VecPush::Inline { grow, size });
+   }
+   let size = ix
+      .func(callee)
+      .ok()?
+      .head(MENU_HEAD)
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Imm { value, .. } => usize::try_from(value).ok(),
+            _ => None,
+         }
+         .filter(fits)
+      })?;
+   Some(VecPush::Function { push: callee, size })
 }
 
 /// The constructor `steps` call with `id` and its length, the row id Discord
@@ -1339,64 +1732,29 @@ fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
    only(found, "the server menu item constructor")
 }
 
-/// The argument the builder spills first, which is the id: the store
-/// lookups it runs take it from the stack, by reference on Linux and macOS
-/// and by value on Windows, while the context stays in a register.
+/// The first argument spilled to the stack is the ID. Folder menus can
+/// keep it in a callee-saved register through several calls first.
 #[cfg(desktop_locators)]
-fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
-   let sp = ix.isa.sp();
-   let args = (0..3).map(|at| ix.isa.slot_arg(at)).collect::<Option<Vec<Reg>>>()?;
-   let mut live = args.clone();
-   let mut frames = HashSet::from([sp]);
-   let mut sized = false;
-   let probed = if ix.isa == crate::index::Isa::Aarch64 { 15 } else { 0 };
-   for step in head {
-      // Windows probes a large frame's stack with a call taking its size.
-      let probe = std::mem::replace(
-         &mut sized,
-         matches!(step.op, Op::Imm { reg, .. } if reg == probed),
-      );
-      match step.op {
-         Op::Offset { reg, base, .. }
-         | Op::Move {
-            dst: reg,
-            src: base,
-         } if frames.contains(&base) => {
-            frames.insert(reg);
-         },
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            size: 8,
-            ..
-         } if frames.contains(&base) => {
-            if let Some(arg) = live.iter().position(|&reg| reg == value) {
-               return Some(arg);
-            }
-         },
-         Op::StorePair {
-            values,
-            base,
-            size: 8,
-            ..
-         } if frames.contains(&base) => {
-            if let Some(arg) = values
-               .iter()
-               .find_map(|&value| live.iter().position(|&reg| reg == value))
-            {
-               return Some(arg);
-            }
-         },
-         Op::Call(_) if !probe => return None,
-         _ => {},
+fn id_arg(ix: &Index<'_>, flat: &[Step]) -> Option<usize> {
+   let [a, b, c] = [0, 1, 2].map(|i| ix.isa.slot_arg(i));
+   let steps = seeded_steps(ix, flat.to_vec(), &[(a?, 0), (b?, 1), (c?, 2)]);
+   let mut id = None;
+   flow::walk(ix.isa, &steps, |_, step, regs| {
+      if id.is_some() {
+         return;
       }
-      for (arg, reg) in live.iter_mut().zip(&args) {
-         if step.writes & (1 << *reg) != 0 {
-            *arg = Reg::MAX;
+      for (base, _, value) in stored_words(ix, step) {
+         let Value::Reg(reg) = value else { continue };
+         if let Val::Stack(at) = regs[usize::from(base)]
+            && at < crate::locate::ARG / 2
+            && let Some(arg @ 0..=2) = arg_offset(regs[usize::from(reg)])
+         {
+            id = usize::try_from(arg).ok();
+            break;
          }
       }
-   }
-   None
+   });
+   id
 }
 
 /// The click handler the menu asks for each row's action, from the vtables
@@ -1406,69 +1764,110 @@ fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
 fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
    let out = ix.isa.slot().ok_or("ISA has no return slot")?;
    let mut found = Vec::new();
-   for caller in build.callers().iter() {
-      for step in caller.flat_steps() {
-         let Op::Addr { target, .. } = step.op else {
-            continue;
-         };
-         let words = (0..6)
-            .map(|slot| ix.image.read_usize(target + slot * 8))
-            .collect::<Option<Vec<usize>>>();
-         let Some([_, size, align, _, _, call]) = words.as_deref() else {
-            continue;
-         };
-         if *size > 0x100 || !align.is_power_of_two() || ix.func(*call).is_err() {
-            continue;
+   for handler in item_handlers(ix, build) {
+      let mut tag = None;
+      let mut vtable = false;
+      let flat = handler.flat_steps();
+      let head = &flat[..flat.len().min(MENU_HEAD)];
+      flow::follow(ix.isa, head, out, |step, holds| {
+         if let Some((base, 0, 8)) = clears(ix, step)
+            && holds(base)
+         {
+            tag = Some(0);
          }
-         let Ok(handler) = ix.func(*call) else {
-            continue;
-         };
-         let mut tag = None;
-         let mut vtable = false;
-         let flat = handler.flat_steps();
-         let head = &flat[..flat.len().min(MENU_HEAD)];
-         flow::follow(ix.isa, head, out, |step, holds| {
-            if let Some((base, 0, 8)) = clears(ix, step)
-               && holds(base)
-            {
-               tag = Some(0);
-            }
-            match step.op {
-               Op::Store {
-                  value: Value::Imm(value),
-                  base,
-                  offset: 0,
-                  size: 8,
-               } if holds(base) => tag = Some(value),
-               Op::Store {
-                  value,
-                  base,
-                  offset: 0,
-                  size: 8,
-               } if holds(base) && ix.isa.is_zero(value) => tag = Some(0),
-               Op::Store {
-                  base,
-                  offset: 16,
-                  size: 8,
-                  ..
-               } if holds(base) => vtable = true,
-               Op::StorePair {
-                  base,
-                  offset: 8 | 16,
-                  size: 8,
-                  ..
-               } if holds(base) => vtable = true,
-               _ => {},
-            }
-         });
-         if let Some(tag) = tag.filter(|_| vtable) {
-            found.push((*call, tag));
+         match step.op {
+            Op::Store {
+               value: Value::Imm(value),
+               base,
+               offset: 0,
+               size: 8,
+            } if holds(base) => tag = Some(value),
+            Op::Store {
+               value,
+               base,
+               offset: 0,
+               size: 8,
+            } if holds(base) && ix.isa.is_zero(value) => tag = Some(0),
+            Op::Store {
+               base,
+               offset: 16,
+               size: 8,
+               ..
+            } if holds(base) => vtable = true,
+            Op::StorePair {
+               base,
+               offset: 8 | 16,
+               size: 8,
+               ..
+            } if holds(base) => vtable = true,
+            _ => {},
          }
+      });
+      if let Some(tag) = tag.filter(|_| vtable) {
+         found.push((handler.start, tag));
       }
    }
-   found.sort_unstable();
-   found.dedup();
    only(found, "the server menu's click handler")
+}
+
+/// The builder of an open submenu's rows, handed to the menu beside
+/// [`item_select`]'s handler: it, or the one function it wraps, ends on the
+/// rows step like the menu's own builder.
+#[cfg(desktop_locators)]
+fn item_submenu(ix: &Index<'_>, build: &Func<'_>, rows: usize) -> Found<usize> {
+   let found = item_handlers(ix, build)
+      .into_iter()
+      .filter(|handler| {
+         if Abi::sret(&[Ptr, Ptr])
+            .check(ix, "server submenu", handler.start)
+            .is_err()
+         {
+            return false;
+         }
+         let Some(id) = ix.isa.slot_arg(1) else {
+            return false;
+         };
+         let mut passed = false;
+         flow::follow(ix.isa, &handler.steps(), id, |step, holds| {
+            passed |=
+               matches!(step.op, Op::Call(_) | Op::Jump(_)) && ix.isa.arg(0).is_some_and(holds);
+         });
+         if !passed {
+            return false;
+         }
+         let calls = handler.calls();
+         calls.contains(&rows)
+            || calls
+               .iter()
+               .filter(|&&callee| callee != build.start)
+               .any(|&callee| {
+                  ix.func(callee)
+                     .is_ok_and(|inner| inner.calls().contains(&rows))
+               })
+      })
+      .map(|handler| handler.start)
+      .collect::<Vec<_>>();
+   only(found, "the server menu's submenu builder")
+}
+
+/// The `call` of every `Fn` vtable the callers of `build` load.
+#[cfg(desktop_locators)]
+fn item_handlers<'ix>(ix: &'ix Index<'_>, build: &Func<'ix>) -> Vec<Func<'ix>> {
+   build
+      .callers()
+      .iter()
+      .flat_map(Func::flat_steps)
+      .filter_map(|step| {
+         let Op::Addr { target, .. } = step.op else {
+            return None;
+         };
+         let word = |slot: usize| ix.image.read_usize(target + slot * 8);
+         if word(1)? > 0x100 || !word(2)?.is_power_of_two() {
+            return None;
+         }
+         ix.func(word(5)?).ok()
+      })
+      .collect()
 }
 
 /// The server list menu's Mark As Read, run on `Context<Workspace>` with
@@ -1491,8 +1890,12 @@ impl std::fmt::Display for MarkRead {
    }
 }
 
-/// Where builds name the menu's actions, the one caller of the function
-/// matching an action against both `mark-guild-read` and `mute-guild-for-`.
+/// The server list menu's Mark As Read handler.
+///
+/// Where builds name the menu's actions, it is the one caller of the function
+/// in `guild_menu.rs` matching an action against both `mark-guild-read` and
+/// `mute-guild-for-`. From 2.0.101557 it compares `mark-guild-read` as two
+/// overlapping immediate words, so its last eight bytes are what is found.
 ///
 /// Before that, the server list menu builder (one of those loading "Hide
 /// Muted Channels") boxes the server id beside the handler's `Fn` vtable in
@@ -1503,9 +1906,19 @@ pub fn mark_read(ix: &Index<'_>) -> Found<MarkRead> {
    const ID: &[u8] = b"MARK_AS_READ";
    /// Calls past the row's constructor the boxing may sit behind.
    const AFTER: usize = 4;
+   /// The last word of `mark-guild-read`.
+   const TAIL: u64 = u64::from_le_bytes(*b"ild-read");
+   let named = ix.literal(b"mark-guild-read");
    let actions = ix
-      .literal(b"mark-guild-read")
-      .and(&ix.literal(b"mute-guild-for-"));
+      .literal(b"mute-guild-for-")
+      .and(&ix.source("channel-list-view/src/guild_menu.rs"))
+      .filter(|func| {
+         named.iter().any(|them| them.start == func.start)
+            || func
+               .flat_steps()
+               .iter()
+               .any(|step| matches!(step.op, Op::Imm { value, .. } if value == TAIL))
+      });
    if actions.iter().next().is_some() {
       let dispatch = actions.one("the server menu's action dispatcher")?;
       let handler = dispatch.callers().one("the server menu's action handler")?;

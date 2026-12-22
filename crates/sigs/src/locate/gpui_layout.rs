@@ -63,6 +63,9 @@ pub struct StyleOffsets {
    #[serde(default)]
    pub strikethrough:   Option<TextLine>,
    pub flex_shrink:     usize,
+   /// `Option<f32>`, which a build that does not print it leaves [`None`].
+   #[serde(default)]
+   pub flex_grow:       Option<usize>,
    pub opacity:         usize,
    pub background:      usize,
    pub border_color:    usize,
@@ -273,10 +276,39 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
       Some((field, vtable))
    })
    .or_else(pair)?;
-   let copy = copies(ix, &steps, &regs)
+   let size = copies(ix, &steps, &regs)
       .into_iter()
-      .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
-   Some((usize::try_from(field).ok()?, copy.len))
+      .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))
+      .map(|copy| copy.len)
+      .or_else(|| copied_out(ix, &steps, steps[vtable].at))?;
+   Some((usize::try_from(field).ok()?, size))
+}
+
+/// How far `steps` past `after` write into the return slot, for a setter that
+/// copies `self` out with inline loads and stores (macOS arm64 2.0.101557).
+fn copied_out(ix: &Index<'_>, steps: &[Step], after: usize) -> Option<usize> {
+   let mut end = None;
+   flow::follow(ix.isa, steps, ix.isa.sret(), |step, holds| {
+      let (base, offset, size) = match step.op {
+         Op::Store {
+            base, offset, size, ..
+         }
+         | Op::VecStore {
+            base, offset, size, ..
+         } => (base, offset, isize::from(size)),
+         Op::StorePair {
+            base, offset, size, ..
+         }
+         | Op::VecStorePair {
+            base, offset, size, ..
+         } => (base, offset, 2 * isize::from(size)),
+         _ => return,
+      };
+      if step.at > after && holds(base) {
+         end = end.max(usize::try_from(offset + size).ok());
+      }
+   });
+   end
 }
 
 /// The field `style_mut` loads from the `Interactivity` it reads at
@@ -852,6 +884,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       underline: None,
       strikethrough: None,
       flex_shrink: get("flex_shrink")?,
+      flex_grow: fields.get("flex_grow").copied(),
       opacity: get("opacity")?,
       background: get("background")?,
       border_color: get("border_color")?,
@@ -892,6 +925,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       (style.white_space, 1),
       (style.font_style.unwrap_or_default(), 1),
       (style.flex_shrink, 8),
+      (style.flex_grow.unwrap_or_default(), 8),
       (style.opacity, 8),
       (style.background, 0x48),
       (style.border_color, 20),

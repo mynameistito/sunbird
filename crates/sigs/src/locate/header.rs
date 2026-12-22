@@ -158,7 +158,7 @@ fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
    let Ok(func) = ix.func(func) else {
       return false;
    };
-   let steps = func.head(HEAD);
+   let steps = func.leaf_steps().into_iter().take(HEAD).collect::<Vec<_>>();
    let regs = regs_of(ix, &steps);
    let stack = |at: usize, base: Reg| {
       match regs[at][usize::from(base)] {
@@ -437,7 +437,7 @@ fn node_svg(ix: &Index<'_>, child_node: usize) -> Found<NodeSvg> {
    let mut pushes = ix
       .call_sites(new)
       .into_iter()
-      .filter_map(|site| leaf_push(ix, &ix.function(site)?.flat_steps(), site, new))
+      .filter_map(|site| leaf_push(ix, &ix.function(site)?.leaf_steps(), site, new))
       .collect::<Vec<_>>();
    pushes.sort_unstable();
    pushes.dedup();
@@ -668,8 +668,8 @@ pub struct NameStyle {
    pub typography:  usize,
    /// The name's text style, before a setting adds to it for bolder names.
    pub style:       u32,
-   /// `scale(px: f32) -> f32`, applying Discord's zoom to a size.
-   pub scale:       usize,
+   /// How Discord's zoom applies to a size.
+   pub scale:       Scale,
    /// `line_height(node, px: f32) -> node`.
    pub line_height: usize,
    /// The name's line height before `scale`, in px.
@@ -811,7 +811,16 @@ fn reads(ix: &Index<'_>, step: &Step) -> u32 {
       } => bit(base) | bit(first) | bit(second),
       Op::LoadIndexed { base, index, .. } => bit(base) | bit(index),
       Op::Cmp { reg, .. } => bit(reg),
-      Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Addr { .. } | Op::Imm { .. } | Op::Ret => 0,
+      Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Addr { .. } | Op::Imm { .. }
+      | Op::SetCond { .. } | Op::Ret => 0,
+      Op::Select { if_true, if_false, .. } => bit(if_true) | bit(if_false),
+      Op::Test { lhs, rhs, .. } | Op::Logic { lhs, src: rhs, .. } => {
+         match rhs {
+            Value::Reg(reg) => bit(lhs) | bit(reg),
+            Value::Imm(_) => bit(lhs),
+         }
+      },
+      Op::LogicMem { dst, base, .. } => bit(dst) | bit(base),
       Op::Global { .. } | Op::VecGlobal { .. } | Op::Other => u32::MAX,
    }
 }
@@ -961,6 +970,7 @@ fn pick_push(pushes: &[(usize, usize, bool)], kindless: bool) -> Found<usize> {
 /// with `text_color`.
 pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    const HEAD: usize = 24;
+   const CHILD_HEAD: usize = 40;
    let isa = ix.isa;
    let (Some(node), Some(text_arg), Some(kind_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
       return Err("no argument registers".to_owned());
@@ -968,14 +978,17 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    let child_node = ix.func(header.child_node)?;
    // arm64 builds pass the kind from an outlined stub both pushes share.
    let head = |func: &Func<'_>| {
-      let mut steps = func.flat_steps();
+      let mut steps = func.leaf_steps();
       steps.truncate(HEAD);
       steps
    };
-   let push_child = child_push(ix, &head(&child_node))?;
+   // macOS x86-64 101557 copies the child twice before pushing it.
+   let mut child_head = child_node.leaf_steps();
+   child_head.truncate(CHILD_HEAD);
+   let push_child = child_push(ix, &child_head)?;
    let kind_of = |steps: &[Step]| passed_kind(ix, steps, push_child.start, kind_arg);
    // From build 101557 the push is no longer generic over the node kind.
-   let child_kind = kind_of(&head(&child_node));
+   let child_kind = kind_of(&child_head);
    // (push, its size, whether it passes child_node's own kind rather than a
    // copy)
    let pushes = push_child
@@ -1086,11 +1099,28 @@ fn same_kind(ix: &Index<'_>, first: usize, second: usize) -> bool {
    calls_of(first).is_some_and(|calls| !calls.is_empty() && Some(calls) == calls_of(second))
 }
 
+/// How Discord applies its zoom to a size in px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Scale {
+   /// `scale(px: f32) -> f32`.
+   Call(usize),
+   /// The same steps inlined at each size, as 2.0.101557 does: `px *
+   /// read(first)`, then times `read(second)` unless `skip_second()` answers
+   /// true. `read(setting: *const _) -> f32` reads a float setting and
+   /// `skip_second() -> bool` takes nothing.
+   Inline {
+      skip_second: usize,
+      read:        usize,
+      first:       usize,
+      second:      usize,
+   },
+}
+
 /// Locates [`NameStyle`] in the header builders or the calls they make.
 ///
 /// The name builder picks its style as `reg += style; arg1 = reg; call
-/// typography`, then sets the line height by loading the height, calling
-/// `scale` and then `line_height`.
+/// typography`, then sets the line height by loading the height, scaling it
+/// ([`Scale`]) and calling `line_height`.
 pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
    let mut funcs = builders(header);
    for builder in builders(header) {
@@ -1109,61 +1139,214 @@ pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
 
 /// The [`NameStyle`] `func` sets on a node, if it styles one as a name.
 fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
-   const PICK: usize = 12;
    const HEIGHT: usize = 48;
-   let arg1 = ix.isa.arg(1)?;
    let steps = ix.func(func).ok()?.steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, offset } = step.op else {
+   (0..steps.len()).find_map(|at| {
+      let (style, call) = added_style(ix, &steps, at).or_else(|| helper_style(ix, &steps, at))?;
+      let Op::Call(typography) = steps[call].op else {
          return None;
       };
-      let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
-      if reg != base || reg == ix.isa.sp() {
-         return None;
-      }
-      let window = &steps[at + 1..steps.len().min(at + PICK)];
-      let call = window
-         .iter()
-         .position(|step| matches!(step.op, Op::Call(_)))?;
-      let moved = window[..call].iter().any(|step| {
+      let after = &steps[call + 1..steps.len().min(call + HEIGHT - 1)];
+      let (scale, height, rest) = called_scale(ix, after).or_else(|| inlined_scale(ix, after))?;
+      let line_height = rest.iter().find_map(|step| {
+         match step.op {
+            Op::Call(callee) => Some(callee),
+            _ => None,
+         }
+      })?;
+      Some(NameStyle {
+         typography,
+         style,
+         scale,
+         line_height,
+         height,
+      })
+   })
+}
+
+/// `reg += style; arg1 = reg; call typography` at `at`: the style and the
+/// call's index.
+fn added_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)> {
+   const PICK: usize = 12;
+   let arg1 = ix.isa.arg(1)?;
+   let Op::Offset { reg, base, offset } = steps[at].op else {
+      return None;
+   };
+   let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
+   if reg != base || reg == ix.isa.sp() {
+      return None;
+   }
+   let window = &steps[at + 1..steps.len().min(at + PICK)];
+   let call = window
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   window[..call]
+      .iter()
+      .any(|step| {
          step.op
             == Op::Move {
                dst: arg1,
                src: reg,
             }
-      });
-      let Op::Call(typography) = window[call].op else {
+      })
+      .then_some((style, at + 1 + call))
+}
+
+/// macOS x86-64 2.0.101557 outlines the add into `style(bold) = bold +
+/// style`, spills its answer and reloads it into `arg1` right before `call
+/// typography`: the style and the call's index.
+fn helper_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)> {
+   const SPILL: usize = 3;
+   const RELOAD: usize = 40;
+   const SHORT: usize = 16;
+   let (arg0, arg1, ret) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.ret());
+   let Op::Call(helper) = steps[at].op else {
+      return None;
+   };
+   let helper = ix
+      .func(helper)
+      .ok()
+      .filter(|helper| helper.size() <= SHORT)?;
+   let style = helper.steps().iter().find_map(|step| {
+      match step.op {
+         Op::Offset { reg, base, offset } if reg == ret && base == arg0 => {
+            u32::try_from(offset).ok().filter(|&style| style < 0x100)
+         },
+         _ => None,
+      }
+   })?;
+   let (spill, slot) = steps[at + 1..steps.len().min(at + 1 + SPILL)]
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 4,
+            } if value == ret => Some((base, offset)),
+            _ => None,
+         }
+      })?;
+   let reloads = &steps[at + 1..steps.len().min(at + RELOAD)];
+   let load = reloads.iter().position(|step| {
+      step.op
+         == Op::Load {
+            reg:    arg1,
+            base:   spill,
+            offset: slot,
+            size:   4,
+         }
+   })?;
+   matches!(reloads.get(load + 1)?.op, Op::Call(_)).then_some((style, at + 2 + load))
+}
+
+/// A line height in px between 8 and 64 at `target`.
+fn height_at(ix: &Index<'_>, target: usize) -> Option<f32> {
+   let height = f32::from_le_bytes(ix.image.read(target, 4)?.try_into().ok()?);
+   (8.0..=64.0).contains(&height).then_some(height)
+}
+
+/// `scale` called on a loaded height, and the steps after the call.
+fn called_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32, &'st [Step])> {
+   after.windows(2).enumerate().find_map(|(load, pair)| {
+      let (
+         Op::Global {
+            target,
+            store: false,
+         },
+         Op::Call(scale),
+      ) = (pair[0].op, pair[1].op)
+      else {
          return None;
       };
-      if !moved {
-         return None;
-      }
-      let after = &steps[at + 2 + call..steps.len().min(at + HEIGHT + call)];
-      after.windows(2).enumerate().find_map(|(load, pair)| {
-         let (
-            Op::Global {
-               target,
-               store: false,
+      Some((
+         Scale::Call(scale),
+         height_at(ix, target)?,
+         &after[load + 2..],
+      ))
+   })
+}
+
+/// [`Scale::Inline`] applied to a height, and the steps after it: `call
+/// skip_second`, `arg0 = first; call read`, a multiply by the height, then
+/// `arg0 = second; call read` behind a branch.
+fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32, &'st [Step])> {
+   const NEAR: usize = 8;
+   let arg0 = ix.isa.arg(0)?;
+   let setting = |steps: &[Step]| {
+      steps.windows(2).enumerate().find_map(|(at, pair)| {
+         match (pair[0].op, pair[1].op) {
+            (Op::Addr { reg, target }, Op::Call(read)) if reg == arg0 => {
+               Some((at + 2, target, read))
             },
-            Op::Call(scale),
-         ) = (pair[0].op, pair[1].op)
-         else {
-            return None;
-         };
-         let height = f32::from_le_bytes(ix.image.read(target, 4)?.try_into().ok()?);
-         let line_height = after[load + 2..].iter().find_map(|step| {
+            _ => None,
+         }
+      })
+   };
+   let near = |from: usize| &after[from.min(after.len())..after.len().min(from + NEAR)];
+   (0..after.len()).find_map(|at| {
+      let (used, first, read) = setting(&after[at..after.len().min(at + 2)])?;
+      let skip_second = after[at.saturating_sub(NEAR)..at]
+         .iter()
+         .rev()
+         .find_map(|step| {
             match step.op {
                Op::Call(callee) => Some(callee),
                _ => None,
             }
          })?;
-         (8.0..=64.0).contains(&height).then_some(NameStyle {
-            typography,
-            style,
-            scale,
-            line_height,
-            height,
-         })
-      })
+      let rest = at + used;
+      let height = near(rest).iter().find_map(|step| {
+         match step.op {
+            Op::Global {
+               target,
+               store: false,
+            } => height_at(ix, target),
+            _ => None,
+         }
+      })?;
+      let (used, second, again) = setting(near(rest))?;
+      (again == read).then_some((
+         Scale::Inline {
+            skip_second,
+            read,
+            first,
+            second,
+         },
+         height,
+         &after[rest + used..],
+      ))
    })
+}
+
+/// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+/// setters write.
+///
+/// [`NodeText::color`] calls it, then stores a color's `Some` at the style's
+/// `text_color`. Linux has a second copy the header doesn't use.
+pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<usize> {
+   let ret = ix.isa.ret();
+   let some = Op::Store {
+      value:  Value::Imm(1),
+      base:   ret,
+      offset: isize::try_from(text_color).map_err(|err| err.to_string())?,
+      size:   4,
+   };
+   let getters = ix
+      .func(text.color)?
+      .calls()
+      .into_iter()
+      .filter_map(|setter| {
+         let mut steps = ix.func(setter).ok()?.steps().into_iter();
+         let getter = steps.find_map(|step| match step.op {
+            Op::Call(addr) => Some(addr),
+            _ => None,
+         })?;
+         // Skip padding after the call, but never a write to the return register.
+         let next = steps.find(|step| step.op != Op::Other || step.writes & (1 << ret) != 0)?;
+         (next.op == some).then_some(getter)
+      })
+      .collect();
+   only(getters, "the node style getter")
 }

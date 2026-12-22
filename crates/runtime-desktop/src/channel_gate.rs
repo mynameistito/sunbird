@@ -50,7 +50,7 @@ const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/i
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
 /// How long a start's banner waits for the overlay hook.
-const BANNER_WAIT: Duration = Duration::from_secs(60);
+pub const BANNER_WAIT: Duration = Duration::from_secs(60);
 
 /// How this Discord gets the build a channel needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

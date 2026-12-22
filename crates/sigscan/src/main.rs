@@ -596,7 +596,12 @@ fn check(
                }
             });
             checks.report("access enforced", || {
-               locate::access_enforced(ix).map(|func| at(func.start))
+               locate::access_enforced(ix)
+                  .map(|func| at(func.start))
+                  .or_else(|_| {
+                     locate::access_enforced_inline(ix)
+                        .map(|patches| format!("inline {patches:x?}"))
+                  })
             });
             if abi == x86::Abi::SysV && !macho {
                checks.report("va scaler lookup", || {
@@ -659,11 +664,34 @@ fn check(
                         "typography {} style {:#x}, scale {}, line_height {} {}px",
                         at(style.typography),
                         style.style,
-                        at(style.scale),
+                        match style.scale {
+                           locate::header::Scale::Call(scale) => at(scale),
+                           locate::header::Scale::Inline {
+                              skip_second,
+                              read,
+                              first,
+                              second,
+                           } =>
+                              format!(
+                                 "inline (skip {}, read {}, {first:#x} {second:#x})",
+                                 at(skip_second),
+                                 at(read)
+                              ),
+                        },
                         at(style.line_height),
                         style.height
                      )
                   })
+            });
+            checks.report("node style", || {
+               let header = header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())?;
+               let layout = layouts
+                  .as_ref()
+                  .map_err(|_| "needs the layouts".to_owned())?;
+               let text = locate::header::node_text(ix, header)?;
+               locate::header::node_style(ix, &text, layout.style.text_color).map(at)
             });
          },
          // Desktop Phoenix built for arm64, on macOS or Linux.
@@ -791,11 +819,21 @@ fn check(
                   .map(|dismiss| format!("{dismiss:x?}"))
             });
             checks.report("access enforced", || {
-               phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start))
+               phoenix_sigs::locate::access_enforced(ix)
+                  .map(|func| at(func.start))
+                  .or_else(|_| {
+                     phoenix_sigs::locate::access_enforced_inline(ix)
+                        .map(|patches| format!("inline {patches:x?}"))
+                  })
             });
             if macho {
                checks.report("pages under frame", || {
-                  locate::macos::pages_under_frame(ix).map(at)
+                  locate::macos::pages_under_frame(ix).map(|found| {
+                     match found {
+                        locate::macos::PagesGate::Func(func) => at(func),
+                        loads @ locate::macos::PagesGate::Loads(_) => format!("{loads:x?}"),
+                     }
+                  })
                });
                checks.report("relaunch", || {
                   locate::macos::relaunch(ix).map(|found| format!("{found:x?}"))
@@ -839,6 +877,15 @@ fn check(
       if family == Family::Desktop && !macho && image.pdata.is_none() {
          checks.report("wayland frame", || {
             locate::wayland_frame(ix).map(|found| format!("{found:x?}"))
+         });
+         checks.report("x11 frame", || {
+            let found = locate::x11_frame(ix)?;
+            Ok(format!(
+               "refresh {}, state arg {}, force_render {:#x}",
+               locate::hookable(ix, found.refresh)?,
+               found.state_arg,
+               found.force_render
+            ))
          });
          checks.report("primary display", || {
             locate::linux_primary_display(ix).map(|found| format!("{found:x?}"))
@@ -1259,11 +1306,11 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x} ({} args, scope {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
+      "overlay {:#x} ({} args, hook {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
        footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,
-      found.overlay_scope,
+      found.overlay_hook,
       found.vec_push_any,
       found.modal_new,
       found.modal_into_any,

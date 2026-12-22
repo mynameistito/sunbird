@@ -25,6 +25,7 @@ use crate::{
       gpui::anchored,
       gpui_layout::handler_store,
       regs_of,
+      vec_push::VecPush,
    },
 };
 
@@ -49,8 +50,8 @@ pub struct Select {
    /// `SelectOption::new(sret, value ptr, value len, &label)`, moving the
    /// label `SharedString`.
    pub option_new:  usize,
-   /// `Vec<SelectOption>::push(&mut vec, &option)`, moving the option.
-   pub option_push: usize,
+   /// How the picker appends each option to its `Vec<SelectOption>`.
+   pub option_push: VecPush,
    pub size:        usize,
    pub option_size: usize,
    /// The `Option<Rc<dyn Fn(&SharedString, &mut Window, &mut App)>>`
@@ -151,6 +152,23 @@ fn builders(ix: &Index<'_>) -> Found<Select> {
       }
    }
 
+   let (option_new, option_push) = option_builders(ix, before)?;
+   Ok(Select {
+      new,
+      options,
+      value,
+      into_any,
+      option_new,
+      option_push,
+      size,
+      option_size: option_push.size(),
+      on_change,
+   })
+}
+
+/// `SelectOption::new` and how the picker appends each option, from the
+/// calls it makes before its anchor.
+fn option_builders(ix: &Index<'_>, before: &[(usize, usize)]) -> Found<(usize, VecPush)> {
    // Each option is `SelectOption::new` then `Vec::push`, which copies the
    // option in.
    let mut pairs = HashMap::<(usize, usize), usize>::new();
@@ -160,30 +178,22 @@ fn builders(ix: &Index<'_>) -> Found<Select> {
    let found = pairs
       .into_iter()
       .filter(|&(_, count)| count >= OPTIONS)
-      .filter_map(|((option_new, option_push), _)| {
-         let steps = ix.func(option_push).ok()?.flat_steps();
+      .filter_map(|((option_new, push), _)| {
+         if let Ok(push @ VecPush::Inline { .. }) = VecPush::decode(ix, push) {
+            return Some((option_new, push));
+         }
+         let steps = ix.func(push).ok()?.flat_steps();
          let regs = regs_of(ix, &steps);
          let [copy] = copies(ix, &steps, &regs)[..] else {
             return None;
          };
-         Some((option_new, option_push, copy.len))
+         Some((option_new, VecPush::Function { push, size: copy.len }))
       })
       .collect::<Vec<_>>();
-   let &[(option_new, option_push, option_size)] = &found[..] else {
+   let &[found] = &found[..] else {
       return Err(format!("{} SelectOption builders", found.len()));
    };
-
-   Ok(Select {
-      new,
-      options,
-      value,
-      into_any,
-      option_new,
-      option_push,
-      size,
-      option_size,
-      on_change,
-   })
+   Ok(found)
 }
 
 /// What `page` calls to copy `size` bytes. arm64 builds move the `Select`

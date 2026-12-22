@@ -278,13 +278,20 @@ fn handed_id(
          .any(|&used| at + reach >= used && at <= used + reach)
    };
    let formats = |at: usize| within(at, NEAR);
-   let ids = (0..code.steps.len())
-      .filter(|&at| within(at, ID_REACH))
-      .filter_map(|at| {
-         let (_, base, offset) = load(&code.steps[at])?;
-         code.stack(at, base, offset)
-      })
+   let mut ids = uses
+      .iter()
+      .filter_map(|&at| hashed_id(ix.isa, &code, at))
       .collect::<Vec<_>>();
+   if ids.is_empty() {
+      ids.extend(
+         (0..code.steps.len())
+            .filter(|&at| within(at, ID_REACH))
+            .filter_map(|at| {
+               let (_, base, offset) = load(&code.steps[at])?;
+               code.stack(at, base, offset)
+            }),
+      );
+   }
    let mut called = code
       .steps
       .iter()
@@ -301,6 +308,53 @@ fn handed_id(
    called.sort_unstable();
    called.dedup();
    called
+}
+
+/// The two branches hashing a member id, with or without a second component.
+/// Both call the same writer on the same state, and only the first hashes the
+/// extra word. A wrapper taking a reference can copy the id into a tuple.
+fn hashed_id(isa: Isa, code: &Code, anchor: usize) -> Option<isize> {
+   let first = usize::from(isa.arg(0)?);
+   let second = usize::from(isa.arg(1)?);
+   let mut calls = (anchor.saturating_sub(100)..anchor)
+      .rev()
+      .filter_map(|at| Some((at, callee(&code.steps[at])?)));
+   let (last, tail) = calls.next()?;
+   let (extra, word) = calls.next()?;
+   let (start, head) = calls.next()?;
+   let state @ Val::Stack(_) = code.regs[extra][first] else {
+      return None;
+   };
+   let args = |at: usize| (code.regs[at][first], code.regs[at][second]);
+   if head != tail || head == word || args(start) != args(last) {
+      return None;
+   }
+   let slot = match args(start) {
+      (writer, Val::Spilled { slot, bias: 0 }) if writer == state => slot,
+      (Val::Stack(tuple), writer) if writer == state => tuple,
+      _ => return None,
+   };
+   // ARM64 can inline the wrapper, reloading the word from the tuple.
+   let copied = |call: usize| {
+      (call.saturating_sub(ID_REACH)..call).rev().find_map(|at| {
+         let (value, base, offset) = store(&code.steps[at])?;
+         (code.stack(at, base, offset) == Some(slot)).then_some(code.regs[at][usize::from(value)])
+      })
+   };
+   let source = copied(start);
+   if source != copied(last) {
+      return None;
+   }
+   let id = match source {
+      Some(Val::Spilled { slot: id, bias: 0 }) => id,
+      None if args(start).0 == state => slot,
+      _ => return None,
+   };
+   // Spilled also tracks the shorter second component. Only the id is a u64.
+   (start.saturating_sub(ID_REACH)..start).find_map(|at| {
+      let (_, base, offset) = load(&code.steps[at])?;
+      code.stack(at, base, offset).filter(|&slot| slot == id)
+   })
 }
 
 /// The call adding the node the builder call at `built` returned to the row:
@@ -1179,7 +1233,7 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
@@ -1195,7 +1249,7 @@ pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
 }
 
 /// The register x86 frame slots are addressed from, `rbp` on Win64.
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+pub(crate) const fn x86_frame(win64: bool) -> (Reg, Frame) {
    if win64 {
       (5, Frame::Reg(Register::RBP))
    } else {
@@ -1203,14 +1257,14 @@ const fn x86_frame(win64: bool) -> (Reg, Frame) {
    }
 }
 
-const fn loaded(step: &Step) -> Option<usize> {
+pub(crate) const fn loaded(step: &Step) -> Option<usize> {
    match step.op {
       Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
       _ => None,
    }
 }
 
-const fn callee(step: &Step) -> Option<usize> {
+pub(crate) const fn callee(step: &Step) -> Option<usize> {
    match step.op {
       Op::Call(target) => Some(target),
       _ => None,
@@ -1218,7 +1272,7 @@ const fn callee(step: &Step) -> Option<usize> {
 }
 
 /// `(reg, base, offset)` of an 8-byte load.
-const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Load {
          reg,
@@ -1231,7 +1285,7 @@ const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
 }
 
 /// `(value, base, offset)` of an 8-byte register store.
-const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Store {
          value: Value::Reg(value),
@@ -1241,4 +1295,30 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
       } => Some((value, base, offset)),
       _ => None,
    }
+}
+
+#[test]
+fn member_hash_uses_the_same_id_in_both_branches() {
+   use crate::index::test_image::{BASE, arm64};
+
+   let read = |words: &[u32]| {
+      arm64(words, |ix| {
+         let code = Code::new(ix, ix.func(BASE).unwrap().steps());
+         hashed_id(ix.isa, &code, code.steps.len())
+      })
+   };
+   // Both paths copy the id at sp+32 to a tuple at sp+24 before hashing
+   // its first word. Only one path hashes the second component.
+   let mut words = [
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_000C,
+      0x9101_03E0, 0x9400_000E,
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_0005,
+      0xD65F_03C0,
+   ];
+   assert_eq!(read(&words), Some(32));
+   words[7] = 0xF940_17E9; // ldr x9, [sp, #40]
+   assert_eq!(read(&words), None);
+   words[0] = 0xB940_23E9; // ldr w9, [sp, #32]
+   words[7] = words[0];
+   assert_eq!(read(&words), None);
 }

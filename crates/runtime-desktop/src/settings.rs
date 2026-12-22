@@ -382,9 +382,17 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 /// Shows the last gated page and records it as [`PHOENIX_PAGE`]. False when
 /// the guard is not found, since the page is unknown then.
 fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
-   let Some(guards) = found(crate::located::get("locate::settings_visibility", || {
+   let guards = crate::located::get("locate::settings_visibility", || {
       locate::settings_visibility(ix)
-   })) else {
+   });
+   if guards.is_err()
+      && let Ok(tree) = crate::located::get("locate::settings_visibility_tree", || {
+         locate::settings_visibility_tree(ix)
+      })
+   {
+      return show_tree_page(image, &tree);
+   }
+   let Some(guards) = found(guards) else {
       return false;
    };
    // Lowering the span by one leaves the last page out of the gated switch,
@@ -418,6 +426,20 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
          },
          Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
       }
+   }
+   true
+}
+
+/// [`patch_page_visibility`] for an `is_page_visible` compiled as a compare
+/// tree, whose branches past the last gated page's test now always reach
+/// "visible".
+fn show_tree_page(image: &Image<'static>, tree: &locate::VisibilityTree) -> bool {
+   PHOENIX_PAGE.store(tree.page, Ordering::Release);
+   // SAFETY: each patch is one aligned arm64 branch, written from `prepare`
+   // before Discord's threads run.
+   match unsafe { phoenix_sigs::locate::apply_all(image, &tree.patches, true) } {
+      Ok(()) => log::info!("desktop settings: page {} visible", tree.page),
+      Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
    }
    true
 }
@@ -706,26 +728,48 @@ fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
    let tab = gpui::selected_tab();
-   let key = tab.id();
-   let name = tab.title();
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type.
+   unsafe { translate(title, sret, tab.id(), HASH + tab as u64, tab.title()) }
+}
 
+/// Fills `sret` with the text of `key`, or `english` when the language
+/// Discord shows has none.
+///
+/// # Safety
+///
+/// `sret` is writable for a `SharedString`.
+unsafe fn translate(
+   title: &Title,
+   sret: *mut c_void,
+   key: &'static str,
+   hash: u64,
+   english: &'static str,
+) -> *mut c_void {
    let default = Untranslated {
-      text: name.as_ptr(),
-      len:  name.len(),
+      text: english.as_ptr(),
+      len:  english.len(),
       one:  1,
       zero: 0,
    };
-   // SAFETY: `sret` is the caller's slot for a page's name, which translate
-   // fills with the same type; the key and default are static.
-   unsafe {
-      (title.translate)(
-         sret,
-         key.as_ptr(),
-         key.len(),
-         HASH + tab as u64,
-         &raw const default,
-      )
-   }
+   // SAFETY: the caller's `sret`; the key and default are static.
+   unsafe { (title.translate)(sret, key.as_ptr(), key.len(), hash, &raw const default) }
+}
+
+/// Discord's text for `key`, whose `xxh64` is `hash`, in the language it
+/// shows, `None` when translate didn't decode. What an `Arc` answer holds is
+/// never freed, so callers keep it.
+pub fn translated(key: &'static str, hash: u64, english: &'static str) -> Option<String> {
+   let title = TITLE.get()?;
+   let mut text = SharedString::from_static("");
+   // SAFETY: `text` is a `SharedString`, read back right after.
+   let (at, len) = unsafe {
+      translate(title, (&raw mut text).cast(), key, hash, english);
+      SharedString::text_at((&raw const text).cast())
+   }?;
+   // SAFETY: `text` lives and holds `len` bytes at `at`.
+   let text = unsafe { std::slice::from_raw_parts(at, len) };
+   String::from_utf8(text.to_vec()).ok()
 }
 
 /// The header's call of the page-name function for its title.

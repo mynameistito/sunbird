@@ -116,6 +116,9 @@ pub struct FieldLayout {
    pub app_entities:      usize,
    /// The `Weak` inside a `WeakEntity`, what `weak_drop` takes a pointer to.
    pub weak_ptr:          usize,
+   /// The id of `FieldState`'s editor `Entity`, where it is all `text_get`
+   /// reads of the field, so a stand-in holding an id reads any editor.
+   pub editor_id:         Option<usize>,
 }
 
 /// Where a field's placeholder `Option<SharedString>` lives.
@@ -253,6 +256,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          pending_value: set_value.pending_value,
          app_entities,
          weak_ptr: single.weak_ptr,
+         editor_id: editor_id(ix, text_get, entity_map_get),
       },
    }
    .checked(ix)
@@ -261,39 +265,57 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
 /// `FieldState::new(out, a, b)` and `new_multiline`, thunks forwarding to
 /// `inner(out, multiline, a, b)`, that inner function, and the three
 /// `Option<SharedString>` slots it (or a callee holding its tail) last clears.
+/// macOS x86-64 from 2.0.101557 first builds a value from `a` and `b`, in a
+/// call that holds the slots, and then calls `inner(out, &value, multiline,
+/// a, b)`.
 fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
-   // macOS opens with `push rbp; mov rbp, rsp; push rbx; push rax`.
-   const THUNK: usize = 10;
+   // macOS opens with `push rbp; mov rbp, rsp; push rbx; push rax`, and the
+   // 2.0.101557 shape reaches its second call at step 21.
+   const THUNK: usize = 24;
    let isa = ix.isa;
-   let (Some(flag), Some(a), Some(b), Some(from_a), Some(from_b)) = (
-      isa.arg(1),
-      isa.arg(2),
-      isa.arg(3),
-      isa.slot_arg(0),
-      isa.slot_arg(1),
-   ) else {
+   let (Some(from_a), Some(from_b)) = (isa.slot_arg(0), isa.slot_arg(1)) else {
       return Err("no FieldState::new argument registers".to_owned());
    };
-   let thunk = |head: &[Step]| -> Option<(bool, usize)> {
-      let end = head
-         .iter()
-         .position(|step| matches!(step.op, Op::Call(_) | Op::Jump(_)))?;
-      let (Op::Call(target) | Op::Jump(target)) = head[end].op else {
-         return None;
-      };
-      let setup = &head[..end];
-      let moves = |dst: Reg, src: Reg| setup.iter().any(|step| step.op == Op::Move { dst, src });
-      let multiline = setup.iter().rev().find_map(|step| {
-         match step.op {
-            Op::Imm { reg, value } if reg == flag => Some(value),
-            _ => None,
+   let layouts = [1, 2].map(|at| (isa.arg(at), isa.arg(at + 1), isa.arg(at + 2)));
+   let thunk = |head: &[Step]| -> Option<(bool, usize, Option<usize>)> {
+      // Each register's original argument and constant, if it holds either.
+      let mut regs: [(Option<Reg>, Option<u64>); 32] =
+         std::array::from_fn(|reg| (Reg::try_from(reg).ok(), None));
+      let forget = |regs: &mut [(Option<Reg>, Option<u64>); 32], mask: u32| {
+         for (reg, held) in regs.iter_mut().enumerate() {
+            if mask & 1 << reg != 0 {
+               *held = (None, None);
+            }
          }
-      });
-      match multiline {
-         Some(0) if moves(b, from_b) && moves(a, from_a) => Some((false, target)),
-         Some(1) if moves(b, from_b) && moves(a, from_a) => Some((true, target)),
-         _ => None,
+      };
+      let mut first = None;
+      for step in head {
+         match step.op {
+            Op::Call(target) | Op::Jump(target) => {
+               let found = layouts.iter().find_map(|&layout| {
+                  let (Some(flag), Some(a), Some(b)) = layout else {
+                     return None;
+                  };
+                  let multiline = match regs[usize::from(flag)].1? {
+                     0 => false,
+                     1 => true,
+                     _ => return None,
+                  };
+                  (regs[usize::from(a)].0 == Some(from_a) && regs[usize::from(b)].0 == Some(from_b))
+                     .then_some((multiline, target, first))
+               });
+               if found.is_some() || matches!(step.op, Op::Jump(_)) || first.is_some() {
+                  return found;
+               }
+               first = Some(target);
+               forget(&mut regs, isa.caller_saved());
+            },
+            Op::Move { dst, src } => regs[usize::from(dst)] = regs[usize::from(src)],
+            Op::Imm { reg, value } => regs[usize::from(reg)] = (None, Some(value)),
+            _ => forget(&mut regs, step.writes),
+         }
       }
+      None
    };
    let before_ret = |func: &Func<'_>| {
       let mut steps = func.steps();
@@ -325,19 +347,21 @@ fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
       })
    };
 
-   let mut by_inner = HashMap::<usize, [Option<usize>; 2]>::new();
+   let mut by_inner = HashMap::<usize, ([Option<usize>; 2], Option<usize>)>::new();
    for func in ix.heads(THUNK, |head| thunk(head).is_some()) {
-      if let Some((multiline, inner)) = thunk(&func.head(THUNK)) {
-         by_inner.entry(inner).or_default()[usize::from(multiline)].get_or_insert(func.start);
+      if let Some((multiline, inner, value)) = thunk(&func.head(THUNK)) {
+         let (pair, built) = by_inner.entry(inner).or_default();
+         pair[usize::from(multiline)].get_or_insert(func.start);
+         *built = built.or(value);
       }
    }
    let pairs = by_inner
       .into_iter()
-      .filter_map(|(inner, pair)| {
+      .filter_map(|(inner, (pair, value))| {
          let [Some(single), Some(multi)] = pair else {
             return None;
          };
-         Some((single, multi, inner, slots(inner)?))
+         Some((single, multi, inner, slots(inner).or_else(|| slots(value?))?))
       })
       .collect::<Vec<_>>();
    only(pairs, "FieldState::new thunks")
@@ -395,12 +419,13 @@ fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
 /// weak handle right after. The one making the fewest calls sets no props.
 fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew> {
    const HEAD: usize = 24;
-   // x86 builders run to 0x211 bytes before their first `ret`, arm64 ones are
-   // measured whole. Windows arm64 ones run 0x1a0 bytes, addressing their
-   // locals through a copy of `sp`.
+   // x86 builders run to 0x211 bytes before their first `ret`, macOS arm64
+   // ones to 0x19c on 2.0.101557. Windows arm64 ones are measured whole, 0x1a0
+   // bytes, addressing their locals through a copy of `sp`.
+   let pe_arm64 = ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe;
    let most = match ix.isa {
-      Isa::Aarch64 if ix.image.format == Format::Pe => 0x200,
-      Isa::Aarch64 => 0x160,
+      Isa::Aarch64 if pe_arm64 => 0x200,
+      Isa::Aarch64 => 0x1c0,
       _ => 0x260,
    };
    let (Some(app), Some(window), Some(third)) =
@@ -432,7 +457,7 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
       .flat_callers()
       .iter()
       .filter_map(|func| {
-         let end = if ix.isa == Isa::Aarch64 {
+         let end = if pe_arm64 {
             func.end
          } else {
             func
@@ -608,6 +633,54 @@ fn pick_text_get(
    })
 }
 
+/// Where `text_get(out, field, app)` reads the two halves of the editor's id,
+/// when it reads nothing else of the field before `EntityMap::get`, the call
+/// that leaves the field's register dead.
+fn editor_id(ix: &Index<'_>, text_get: usize, get: usize) -> Option<usize> {
+   let field = ix.isa.slot_arg(0)?;
+   let steps = ix.func(text_get).ok()?.flat_steps();
+   let mut halves = Vec::new();
+   let first = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   if !matches!(steps[first].op, Op::Call(target) if target == get) {
+      return None;
+   }
+   for step in &steps[..first] {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } if base == field => halves.push(offset),
+         Op::LoadPair {
+            base,
+            offset,
+            size: 4,
+            ..
+         } if base == field => halves.extend([offset, offset + 4]),
+         op if crate::index::flow::base(op) == Some(field) => return None,
+         Op::Offset { base, .. } if base == field => return None,
+         Op::Move { src, .. } if src == field => return None,
+         Op::Store {
+            value: Value::Reg(value),
+            ..
+         } if value == field => return None,
+         Op::StorePair { values, .. } if values.contains(&field) => return None,
+         _ => {},
+      }
+      if step.writes & 1 << field != 0 {
+         break;
+      }
+   }
+   halves.sort_unstable();
+   match halves[..] {
+      [low, high] if high == low + 4 && low % 4 == 0 => usize::try_from(low).ok(),
+      _ => None,
+   }
+}
+
 /// `(entities, EntityMap::get)` when `func` opens like `text_get(out, field,
 /// app)`: it keeps the return slot in a callee-saved register and calls
 /// `EntityMap::get(app + entities, id)` next.
@@ -666,8 +739,14 @@ fn pick_set_value(
    let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
       // An `Arc` decrement through an outline-atomics helper needs a frame,
       // 0x44 bytes.
-      let most = if flat { 0x60 } else { 0x20 };
-      let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
+      let func = ix.func(func).ok().filter(|func| func.size() <= 0x60)?;
+      // Mach-O includes zero padding after the first helper's return.
+      if !flat && func.size() > 0x20 {
+         let code = ix.image.read(func.start, func.size())?;
+         if ix.image.format != Format::MachO || code[0x20..].iter().any(|&byte| byte != 0) {
+            return None;
+         }
+      }
       let steps = if flat { func.flat_steps() } else { func.steps() };
       let target = steps.iter().find_map(|step| {
          match step.op {
@@ -677,8 +756,13 @@ fn pick_set_value(
       })?;
       Some((steps, target))
    };
+   // macOS x86-64 from 2.0.101557 decrements in the first helper.
    let outlined_drop = |drop: usize| {
-      let (steps, target) = tail(tail(drop, false)?.1, true)?;
+      let (steps, target) = tail(drop, false)?;
+      if steps.iter().any(releases) {
+         return Some(target);
+      }
+      let (steps, target) = tail(target, true)?;
       steps.iter().any(releases).then_some(target)
    };
    let mut found = Vec::new();

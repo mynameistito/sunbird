@@ -277,7 +277,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    };
    let head = &message_steps[..message_steps.len().min(HEAD)];
 
-   let mut message_id = None;
+   let mut fields = Vec::new();
    flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
       if let Op::Load {
          base,
@@ -285,14 +285,13 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          size: 8,
          ..
       } = step.op
-         && message_id.is_none()
          && holds(base)
          && (0x100..0x800).contains(&offset)
       {
-         message_id = usize::try_from(offset).ok();
+         fields.push(offset);
       }
    });
-   let message_id = message_id.ok_or("message body id load not found")?;
+   let message_id = body_id(ix, &flat, &fields)?;
 
    let mut row_colors = None;
    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
@@ -329,6 +328,34 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// Newer builders read an optional attachment before the id. Prefer the
+/// field also addressed when formatting the edited marker, either as a
+/// displacement or an immediate added to the saved message pointer.
+fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
+   let templates = ix.text(b"\x0fmessage-edited-");
+   let mut named = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      if matches!(step.op, Op::Addr {target, ..} if templates.contains(&target)) {
+         for arg in &steps[at.saturating_sub(ARG_REACH)..at] {
+            let offset = match arg.op {
+               Op::Offset { offset, .. } => offset,
+               Op::Imm { value, .. } => isize::try_from(value).unwrap_or_default(),
+               _ => continue,
+            };
+            if fields.contains(&offset) {
+               named.push(offset);
+            }
+         }
+      }
+   }
+   let offset = match fields {
+      [] => return Err("message body id load not found".to_owned()),
+      [first, ..] if named.is_empty() => *first,
+      _ => crate::only(named, "message body id field")?,
+   };
+   usize::try_from(offset).map_err(|err| err.to_string())
 }
 
 /// The loader of the `message-edited-` template that `render_row` calls.
@@ -444,6 +471,204 @@ fn packs_args(ix: &Index<'_>, wrapper: &Func<'_>, inner: usize) -> bool {
       && steps.iter().zip(&regs).any(|(step, regs)| {
          step.op == Op::Call(inner) && regs[usize::from(second)] == flow::Val::Stack(start)
       })
+}
+
+/// The builder of the view [`MessageBody`] draws, and where that view keeps
+/// the time text both message headers and the tooltip clone.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MessageTimes {
+   /// `fn(view: sret, row, ..)`, filling the view from the row.
+   pub func:       usize,
+   /// Integer argument words it reads, the return slot included.
+   pub args:       usize,
+   /// `view + header`, the calendar text (`Today at 3:04 PM`), a `String`.
+   pub header:     usize,
+   /// `view + tooltip`, the full date on hover, a `SmolStr`.
+   pub tooltip:    usize,
+   /// `view + message_id`.
+   pub message_id: usize,
+}
+
+/// Locates [`MessageTimes`].
+///
+/// The builder formats `message-content-{id}` for the row, takes the row's
+/// message `Rc` and id, stores the id at `view.message_id`, and formats the
+/// times in this order: the calendar header, then the full date (style `F`)
+/// that its next call turns into a `SmolStr`. Each result lands in a frame
+/// slot that is copied into the view at the end, whose third word moves
+/// through a general register on every build (the first two through vector
+/// registers on x86-64).
+pub fn message_times(ix: &Index<'_>, row: &MessageRow, body: &MessageBody) -> Found<MessageTimes> {
+   const NEEDLE: &[u8] = b"\x10message-content-";
+   let found = ix
+      .literal(NEEDLE)
+      .iter()
+      .filter_map(|func| times(ix, func, row, body))
+      .collect::<Vec<_>>();
+   let [times] = found.as_slice() else {
+      return Err(format!("{} message time builders", found.len()));
+   };
+   // On arm64 that is the slot and `x0` to `x7`, all the sret thunks carry.
+   if times.args > TIME_ARGS {
+      return Err(format!(
+         "the message time builder at {:#x} reads {} argument words",
+         times.func, times.args
+      ));
+   }
+   Ok(*times)
+}
+
+/// Argument words a detour of [`MessageTimes::func`] forwards, the slot
+/// included.
+pub const TIME_ARGS: usize = 9;
+
+/// The 8-byte stores into the returned view, as each step's index, the
+/// register stored and the view's offset, when `steps` read the row's message
+/// and id off the first argument and store an id at `view.message_id`.
+fn view_stores(
+   isa: Isa,
+   steps: &[Step],
+   row: &MessageRow,
+   body: &MessageBody,
+) -> Option<Vec<(usize, Reg, isize)>> {
+   let (mut rc, mut id) = (false, false);
+   flow::follow(isa, steps, isa.slot_arg(0)?, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && holds(base)
+      {
+         rc |= usize::try_from(offset) == Ok(row.rc);
+         id |= usize::try_from(offset) == Ok(row.id);
+      }
+   });
+   let mut stores = Vec::<(usize, Reg, isize)>::new();
+   let mut index = 0;
+   flow::follow(isa, steps, isa.sret(), |step, holds| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } if holds(base) => stores.push((index, value, offset)),
+         Op::StorePair {
+            values: [first, second],
+            base,
+            offset,
+            size: 8,
+         } if holds(base) => stores.extend([(index, first, offset), (index, second, offset + 8)]),
+         _ => {},
+      }
+      index += 1;
+   });
+   let message_id = isize::try_from(body.message_id).ok()?;
+   if !(rc && id && stores.iter().any(|&(_, _, offset)| offset == message_id)) {
+      return None;
+   }
+   Some(stores)
+}
+
+/// [`MessageTimes`] when `func` is the builder.
+fn times(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   row: &MessageRow,
+   body: &MessageBody,
+) -> Option<MessageTimes> {
+   const FULL: u64 = b'F' as u64;
+   const POINTER: isize = 8;
+   const THIRD: isize = 0x10;
+   let isa = ix.isa;
+   // The row comes first, as does the source of the `String` to `SmolStr` call.
+   let (first, sret) = (isa.slot_arg(0)?, isa.sret());
+   let steps = super::framed_steps(func);
+
+   let stores = view_stores(isa, &steps, row, body)?;
+
+   // Calls returning into a frame slot, with the slot of the `String` their
+   // source argument points at (from 101652 it is that string's own pointer)
+   // and whether an argument register holds the style `F`.
+   let mut calls = Vec::<(isize, Option<isize>, bool)>::new();
+   // Results copied to another frame slot, with the calls made before.
+   let mut moved = Vec::<(usize, isize, isize)>::new();
+   let mut copied = Vec::<(isize, isize)>::new();
+   flow::walk(isa, &steps, |at, step, regs| {
+      let slot = |reg: Reg| {
+         match regs[usize::from(reg)] {
+            flow::Val::Stack(slot) => Some(slot),
+            _ => None,
+         }
+      };
+      if flow::calls(step)
+         && let Some(out) = slot(sret)
+      {
+         let full = (0..8)
+            .filter_map(|n| isa.arg(n))
+            .any(|reg| regs[usize::from(reg)] == flow::Val::Imm(FULL));
+         let from = match regs[usize::from(first)] {
+            flow::Val::Spilled { slot, bias: 0 } => Some(slot - POINTER),
+            _ => slot(first),
+         };
+         calls.push((out, from, full));
+      }
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && let Some(to) = slot(base)
+         && let flow::Val::Spilled {
+            slot: from,
+            bias: 0,
+         } = regs[usize::from(value)]
+      {
+         moved.push((calls.len(), from - THIRD, to + offset - THIRD));
+      }
+      for &(_, value, offset) in stores.iter().filter(|&&(index, ..)| index == at) {
+         if let flow::Val::Spilled { slot, bias: 0 } = regs[usize::from(value)] {
+            copied.push((slot - THIRD, offset - THIRD));
+         }
+      }
+   });
+   let field = |slot: isize| {
+      let mut fields = copied
+         .iter()
+         .filter(|&&(from, _)| from == slot)
+         .map(|&(_, to)| to);
+      let to = fields.next()?;
+      fields.all(|other| other == to).then_some(to)
+   };
+   let full = calls.windows(2).position(|pair| {
+      let [(full_slot, _, full), (_, from, _)] = pair else {
+         return false;
+      };
+      *full && *from == Some(*full_slot)
+   })?;
+   // From 101652 the tooltip returns into a slot other calls use too and is
+   // moved to its own before the next one.
+   let result = |call: usize| {
+      let (slot, ..) = calls[call];
+      moved
+         .iter()
+         .filter(|&&(after, from, _)| after == call + 1 && from == slot)
+         .find_map(|&(.., to)| field(to))
+         .or_else(|| field(slot))
+   };
+   let registers = (0..16).take_while(|&n| isa.arg(n).is_some()).count();
+   Some(MessageTimes {
+      func:       func.start,
+      // arm64 passes the slot in `x8`, past the argument registers.
+      args:       super::stack_arity(ix, func).unwrap_or(registers)
+         + usize::from(isa == Isa::Aarch64),
+      header:     usize::try_from(result(full.checked_sub(1)?)?).ok()?,
+      tooltip:    usize::try_from(result(full + 1)?).ok()?,
+      message_id: body.message_id,
+   })
 }
 
 /// `steps` without the loads and pops that put a register back from the slot

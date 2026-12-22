@@ -12,7 +12,6 @@ let
   };
   workspace = (lib.importTOML ../Cargo.toml).workspace;
   inherit (workspace.package) version;
-  sunhook = import ./sunhook.nix { inherit lib; };
   members = import ./members.nix { inherit lib; };
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
@@ -36,10 +35,6 @@ let
       nativeBuildInputs = [ pkgs.llvmPackages.clang ];
       cargoBuildFlags = packageFlags;
       cargoTestFlags = packageFlags;
-      # Nix vendors sunhook-sys without the sibling C source tree its build script reads.
-      postUnpack = ''
-        ln -s ${sunhook}/shadowhook shadowhook
-      '';
       meta.mainProgram = pname;
       postPatch = members.stub;
     };

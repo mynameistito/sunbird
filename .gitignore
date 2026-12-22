@@ -79,6 +79,8 @@
 !nix/*.nu
 !nix/live-windows/
 !nix/live-windows/*
+!nix/live-macos/
+!nix/live-macos/*
 
 !plugins/
 !plugins/*/
@@ -100,6 +102,12 @@
 !scripts/*.ps1
 !scripts/*.py
 !scripts/*.sh
+!scripts/mobile-colors.json
+!scripts/microcord/
+!scripts/microcord/*.sh
+!scripts/microcord/*.py
+!scripts/microcord/dcb.toml
+!scripts/microcord/README.md
 
 !web/
 !web/discord.json

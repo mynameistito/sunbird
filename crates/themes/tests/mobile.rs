@@ -10,22 +10,28 @@ use phoenix_themes::{
       Base,
       Confidence,
       Evidence,
+      LISTS,
       Mismatch,
       Painted,
       RAW_ALIASES,
       Rgba,
-      SLOTS,
+      Slot,
       SlotMap,
       from_rgba,
       to_rgba,
    },
 };
 
+/// The newest list, which the tests build their stock tables from.
+fn slots() -> &'static [Slot] {
+   LISTS.last().expect("a list")
+}
+
 /// The stock tables of the build the list was made from, as Phoenix stores
 /// them.
 fn stock() -> [Vec<Rgba>; 4] {
    Base::ALL.map(|base| {
-      SLOTS
+      slots()
          .iter()
          .map(|slot| {
             slot.stock[base.index()]
@@ -38,7 +44,7 @@ fn stock() -> [Vec<Rgba>; 4] {
 
 /// The `(name, byte offset)` pairs the binary names itself.
 fn anchors() -> Vec<(&'static str, usize)> {
-   SLOTS
+   slots()
       .iter()
       .enumerate()
       .filter(|(_, slot)| slot.confidence == Confidence::Anchor)
@@ -56,12 +62,9 @@ fn refuses_another_slot_count() {
    for table in &mut tables {
       table.push([0.0; 4]);
    }
-   let err = SlotMap::validate(SLOTS.len() + 1, &anchors(), refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len() + 1, &anchors(), refs(&tables)).unwrap_err();
    assert!(
-      matches!(err, Mismatch::SlotCount {
-         found:    470,
-         expected: 469,
-      }),
+      matches!(err, Mismatch::SlotCount { found: 470, .. }),
       "{err}"
    );
 }
@@ -70,7 +73,7 @@ fn refuses_another_slot_count() {
 fn refuses_a_short_table() {
    let mut tables = stock();
    tables[2].pop();
-   let err = SlotMap::validate(SLOTS.len(), &anchors(), refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &anchors(), refs(&tables)).unwrap_err();
    assert!(
       matches!(err, Mismatch::TableLength {
          base: Base::Midnight,
@@ -86,7 +89,7 @@ fn refuses_a_shifted_or_missing_anchor() {
    let tables = stock();
    let mut shifted = anchors();
    shifted[10].1 += 16;
-   let err = SlotMap::validate(SLOTS.len(), &shifted, refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &shifted, refs(&tables)).unwrap_err();
    assert!(
       matches!(err, Mismatch::Anchors {
          misplaced: 1,
@@ -98,7 +101,7 @@ fn refuses_a_shifted_or_missing_anchor() {
 
    let mut odd = anchors();
    odd[0].1 += 4;
-   let err = SlotMap::validate(SLOTS.len(), &odd, refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &odd, refs(&tables)).unwrap_err();
    assert!(
       matches!(err, Mismatch::Anchors { misplaced: 1, .. }),
       "{err}"
@@ -106,7 +109,7 @@ fn refuses_a_shifted_or_missing_anchor() {
 
    let mut gone = anchors();
    gone.pop();
-   let err = SlotMap::validate(SLOTS.len(), &gone, refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &gone, refs(&tables)).unwrap_err();
    assert!(
       matches!(err, Mismatch::Anchors {
          misplaced: 0,
@@ -118,7 +121,7 @@ fn refuses_a_shifted_or_missing_anchor() {
 
    let mut far = anchors();
    far.push(("background_base_low", usize::MAX - 15));
-   let err = SlotMap::validate(SLOTS.len(), &far, refs(&tables)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &far, refs(&tables)).unwrap_err();
    assert!(
       matches!(err, Mismatch::Anchors { misplaced: 1, .. }),
       "{err}"
@@ -131,7 +134,7 @@ fn tolerates_a_few_recolors_and_refuses_a_shifted_list() {
    for rgba in tables[0].iter_mut().take(20) {
       rgba[0] = 1.0 - rgba[0];
    }
-   let map = SlotMap::validate(SLOTS.len(), &anchors(), refs(&tables)).expect("fits");
+   let map = SlotMap::validate(slots().len(), &anchors(), refs(&tables)).expect("fits");
    assert!(!map.recolored().is_empty() && map.recolored().len() <= 20);
 
    // A token inserted after the last anchor keeps every name in place and
@@ -141,7 +144,7 @@ fn tolerates_a_few_recolors_and_refuses_a_shifted_list() {
       table.insert(0, [0.5; 4]);
       table.pop();
    }
-   let err = SlotMap::validate(SLOTS.len(), &anchors(), refs(&shifted)).unwrap_err();
+   let err = SlotMap::validate(slots().len(), &anchors(), refs(&shifted)).unwrap_err();
    let Mismatch::Fingerprint {
       matched,
       checked: 454,
@@ -155,7 +158,7 @@ fn tolerates_a_few_recolors_and_refuses_a_shifted_list() {
 
 #[test]
 fn never_paints_a_guessed_name() {
-   for slot in SLOTS {
+   for slot in slots() {
       assert_eq!(
          slot.confidence.paints(),
          matches!(
@@ -169,7 +172,7 @@ fn never_paints_a_guessed_name() {
 
 fn map() -> SlotMap {
    let tables = stock();
-   SlotMap::validate(SLOTS.len(), &anchors(), refs(&tables)).expect("fits")
+   SlotMap::validate(slots().len(), &anchors(), refs(&tables)).expect("fits")
 }
 
 fn css(text: &str) -> ThemeSpec {
@@ -177,7 +180,7 @@ fn css(text: &str) -> ThemeSpec {
 }
 
 fn at(name: &str) -> usize {
-   SLOTS
+   slots()
       .iter()
       .position(|slot| slot.name == name)
       .unwrap_or_else(|| panic!("no slot {name}"))
@@ -215,7 +218,7 @@ fn painting_twice_equals_painting_once() {
 fn guessed_slots_keep_their_stock_colors() {
    let map = map();
    let painted = map.paint(&[css(CATPPUCCIN_CSS)]);
-   for (index, slot) in SLOTS.iter().enumerate() {
+   for (index, slot) in slots().iter().enumerate() {
       if !slot.confidence.paints() {
          for base in Base::ALL {
             assert_eq!(
@@ -348,12 +351,12 @@ fn every_shorthand_reaches_a_mobile_slot() {
 fn alias_rows_target_painted_slots_with_the_evidence_they_claim() {
    for alias in ALIASES {
       for to in alias.to {
-         let slot = &SLOTS[at(to)];
+         let slot = &slots()[at(to)];
          assert!(slot.confidence.paints(), "{to}");
          if alias.evidence == Evidence::ValueTwin {
             assert_eq!(
                slot.stock,
-               SLOTS[at(alias.from)].stock,
+               slots()[at(alias.from)].stock,
                "{} -> {to}",
                alias.from
             );

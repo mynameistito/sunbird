@@ -22,6 +22,10 @@ use crate::{
       Step,
       flow,
    },
+   locate::abi::{
+      Abi,
+      Arg,
+   },
 };
 
 /// The div id the render gives the div plugin panels join.
@@ -117,8 +121,8 @@ const SETUP: usize = 8;
 pub const MOST_ARGS: usize = 8;
 
 /// The one call that takes the render's return slot and two of the render's
-/// locals, the stack `Div` and the `Rc`, as its arguments, set up by the steps
-/// just before it.
+/// locals, the stack `Div` and the `Rc` (from 2.0.101989 the element made from
+/// it), as its arguments, set up by the steps just before it.
 fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
    let (Some(slot_reg), Some(div_reg), Some(rc_reg)) =
       (isa.slot(), isa.slot_arg(0), isa.slot_arg(1))
@@ -147,14 +151,14 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       held[at] = holds(slot_reg);
       at += 1;
    });
-   // The steps setting up the call at `at`: those after the previous call.
+   // Where the steps setting up the call at `at` start: after the previous
+   // call.
    let setup = |at: usize| {
       let from = at.saturating_sub(SETUP);
-      let after = steps[from..at]
+      steps[from..at]
          .iter()
          .rposition(|step| matches!(step.op, Op::Call(_)))
-         .map_or(from, |call| from + call + 1);
-      &steps[after..at]
+         .map_or(from, |call| from + call + 1)
    };
    // What last wrote `reg` among `steps`.
    let last_write = |steps: &[Step], reg: Reg| {
@@ -163,14 +167,20 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          .rposition(|step| step.writes & 1 << reg != 0)
          .map(|at| (at, steps[at].op))
    };
-   // Whether `reg` holds the address of one of the frame's locals, which
-   // arm64 forms in two adds past 4 KB.
-   let local = |steps: &[Step], reg: Reg| {
-      let mut steps = steps;
+   // Whether `reg` holds the address of one of the frame's locals when the
+   // call at `at` runs, which arm64 forms in two adds past 4 KB. From
+   // 2.0.101989 the stack `Div`'s address comes from a callee-saved register
+   // set before earlier calls.
+   let local = |at: usize, mut reg: Reg| {
+      let (mut from, mut to) = (setup(at), at);
       loop {
-         match last_write(steps, reg) {
+         match last_write(&steps[from..to], reg) {
             Some((_, Op::Offset { base, .. })) if frames.contains(&Some(base)) => return true,
-            Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
+            Some((at, Op::Offset { base, .. })) if base == reg => to = from + at,
+            Some((at, Op::Move { src, .. })) if isa.caller_saved() & 1 << src == 0 => {
+               (from, to) = (0, from + at);
+               reg = src;
+            },
             _ => return false,
          }
       }
@@ -179,12 +189,11 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       .iter()
       .enumerate()
       .filter(|&(at, call)| {
-         let setup = setup(at);
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
             && held[at]
-            && local(setup, div_reg)
-            && local(setup, rc_reg)
+            && local(at, div_reg)
+            && local(at, rc_reg)
       })
       .filter_map(|(_, call)| {
          match call.op {
@@ -197,4 +206,202 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       [site] => Ok(site),
       _ => Err(format!("{} wrap calls, not 1", sites.len())),
    }
+}
+
+/// Discord's `Node` GPUI-component bridge: builds a keyed component leaf
+/// wrapping an `Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>` with a fresh
+/// fallback node, and pushes it onto a `Node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeComponent {
+   /// `() -> node`, a fresh fallback node.
+   pub node_new:  usize,
+   /// `(out, key_ptr, key_len, rc, vtable, fallback_node) -> out`.
+   pub component: usize,
+   /// `(node, &component) -> node`, moving the component into `node`.
+   pub push:      usize,
+}
+
+/// Where `MountSlot::AccountActions` buttons join the account row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccountActions {
+   /// Pre-2.0.101321 builds draw the account row as GPUI `Div`s inside the
+   /// `user-panels` render, naming the microphone pair `account-input-pair`
+   /// through `Div::id`.
+   DivId,
+   /// From 2.0.101321 the account row is a `Node` tree: `pair` builds the
+   /// input (`0`) and output (`1`) button pairs, and `append` is the call
+   /// adding the input pair to the actions row through `child_node`.
+   Node {
+      pair:       usize,
+      append:     usize,
+      child_node: usize,
+      component:  NodeComponent,
+   },
+}
+
+/// How many steps after a pair builder call its `child_node` append sits.
+const PAIR_APPEND_REACH: usize = 16;
+
+/// Locates where `MountSlot::AccountActions` buttons attach in the account row.
+pub fn account_actions(ix: &Index<'_>) -> Found<AccountActions> {
+   let panel = user_panels(ix)?;
+   let input_pairs = funcs_loading(ix, b"account-input-pair");
+   if panel.anchor == Anchor::Stack {
+      return Ok(AccountActions::DivId);
+   }
+
+   let mutes = funcs_loading(ix, b"user-panel-mute");
+   let pair = input_pairs
+      .and(&mutes)
+      .one("account input pair builder")?;
+   let row = pair.callers().one("account row builder")?;
+   let steps = row.flat_steps();
+   let calls = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(target) = step.op else {
+            return None;
+         };
+         let resolved = row.through_outlined(target).unwrap_or(target);
+         (resolved == pair.start).then_some(at)
+      })
+      .collect::<Vec<_>>();
+   let [first, second] = calls[..] else {
+      return Err(format!(
+         "account row builder {row:?} calls pair builder {pair:?} {} times, not 2",
+         calls.len()
+      ));
+   };
+   let next_call = |after: usize| {
+      steps[after + 1..]
+         .iter()
+         .take(PAIR_APPEND_REACH)
+         .find_map(|step| {
+            let Op::Call(target) = step.op else {
+               return None;
+            };
+            let resolved = row.through_outlined(target).unwrap_or(target);
+            Some((step.at, step.len, resolved))
+         })
+   };
+   let (append, len, child0) =
+      next_call(first).ok_or("no child_node call after account input pair")?;
+   let (_, _, child1) = next_call(second).ok_or("no child_node call after account output pair")?;
+   if child0 != child1 {
+      return Err(format!(
+         "account pairs append through different callees ({child0:#x} vs {child1:#x})"
+      ));
+   }
+   if ix.isa != Isa::Aarch64 && !CALL_LENS.contains(&len) {
+      return Err(format!(
+         "account pair append call at {append:#x} is {len} bytes"
+      ));
+   }
+   let component = node_component(ix)?;
+   Ok(AccountActions::Node {
+      pair: pair.start,
+      append,
+      child_node: child0,
+      component,
+   })
+}
+
+/// Every function loading `text` directly (pooled or NUL-terminated).
+fn funcs_loading<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> crate::index::Funcs<'ix> {
+   ix.funcs(
+      ix.text(text)
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit..hit + 1))
+         .map(|(site, _)| site),
+   )
+}
+
+/// Locates [`NodeComponent`] from Discord's tiny `row-ring` wrapper, which
+/// constructs a fallback node, wraps a GPUI closure with key `"row-ring"`, and
+/// pushes that component onto a `Node`.
+fn node_component(ix: &Index<'_>) -> Found<NodeComponent> {
+   let hits = ix.text(b"row-ring");
+   let ring = funcs_loading(ix, b"row-ring").one("row-ring component builder")?;
+   let steps = ring.flat_steps();
+   let load_at = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if hits.contains(&target)))
+      .ok_or_else(|| format!("row-ring builder {ring:?} does not load row-ring"))?;
+
+   let call_at = |step: &Step| {
+      match step.op {
+         Op::Call(target) => Some(ring.through_outlined(target).unwrap_or(target)),
+         _ => None,
+      }
+   };
+   let node_new = steps[..load_at]
+      .iter()
+      .rev()
+      .find_map(call_at)
+      .ok_or("no node_new call before row-ring")?;
+   if steps[..load_at]
+      .iter()
+      .filter_map(call_at)
+      .filter(|&callee| callee == node_new)
+      .count()
+      < 2
+   {
+      return Err(format!(
+         "row-ring builder {ring:?} does not reuse node_new {node_new:#x}"
+      ));
+   }
+   let mut after = steps[load_at + 1..].iter().filter_map(call_at);
+   let wrapper = after
+      .next()
+      .ok_or("no component wrapper call after row-ring")?;
+   let push = after.next().ok_or("no node push call after row-ring")?;
+
+   let wrapper_func = ix.func(wrapper)?;
+   let wrapper_steps = wrapper_func.flat_steps();
+   // On arm64 the wrapper tail-calls the constructor; x86 calls it and returns.
+   let tail = wrapper_steps.iter().find_map(|step| {
+      match step.op {
+         Op::Jump(target) if !(wrapper_func.start..wrapper_func.end).contains(&target) => {
+            Some(wrapper_func.through_outlined(target).unwrap_or(target))
+         },
+         _ => None,
+      }
+   });
+   let component = if let Some(target) = tail {
+      target
+   } else {
+      let ret_at = wrapper_steps
+         .iter()
+         .rposition(|step| step.op == Op::Ret)
+         .unwrap_or(wrapper_steps.len());
+      wrapper_steps[..ret_at]
+         .iter()
+         .rev()
+         .find_map(|step| {
+            let Op::Call(target) = step.op else {
+               return None;
+            };
+            Some(wrapper_func.through_outlined(target).unwrap_or(target))
+         })
+         .ok_or_else(|| format!("row-ring wrapper {wrapper:#x} calls no component constructor"))?
+   };
+
+   if component == wrapper || push == wrapper || node_new == push {
+      return Err(format!(
+         "row-ring component calls are not distinct (new={node_new:#x}, ctor={component:#x}, \
+          push={push:#x})"
+      ));
+   }
+   Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Ptr, Arg::Ptr, Arg::Ptr]).check(
+      ix,
+      "NodeComponent::new",
+      component,
+   )?;
+   Abi::plain(&[Arg::Ptr, Arg::Ptr]).check(ix, "NodeComponent::push", push)?;
+   Ok(NodeComponent {
+      node_new,
+      component,
+      push,
+   })
 }

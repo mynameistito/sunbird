@@ -56,16 +56,41 @@ pub(crate) enum Made {
    Segmented(ui::Select),
    Progress(ui::Progress),
    Slider(ui::Slider),
+   Range(ui::Range),
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
+   ColorPicker(u32, u64),
+   ColorSwatches(ui::ColorSwatches, u64),
+   Markup(String),
+   HoverRow,
+   Panes { width: u32, height: u32 },
+   ContextMenu,
+   ServerIcon(u64, u32),
+   Tabs(ui::Select),
 }
 
 impl Made {
-   /// Whether the user picks in it, which only shows once the page draws
-   /// again.
+   const fn pick_color(&mut self, rgb: u32, revision: u64) -> bool {
+      let (color, current) = match self {
+         Self::ColorPicker(color, current) => (color, current),
+         Self::ColorSwatches(swatches, current) => (&mut swatches.color, current),
+         _ => return false,
+      };
+      if *current != revision {
+         return false;
+      }
+      *color = rgb;
+      true
+   }
+
+   /// Whether what the user did in it is drawn from the node rather than
+   /// held by the platform, as a range's dragged pair is.
    const fn picks(&self) -> bool {
-      matches!(self, Self::Select(_) | Self::Segmented(_) | Self::Radio(_))
+      matches!(
+         self,
+         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_) | Self::Tabs(_)
+      )
    }
 }
 
@@ -87,6 +112,8 @@ pub struct NodeData {
    /// replaces the plugin's text or pick until the plugin sets it again.
    pub(crate) typed:     Option<String>,
    pub(crate) highlight: bool,
+   /// From `set-active-color`, as 0xAARRGGBB.
+   pub(crate) color:     Option<u32>,
 }
 
 impl NodeData {
@@ -103,6 +130,7 @@ impl NodeData {
          page: None,
          typed: None,
          highlight: false,
+         color: None,
       }))
    }
 
@@ -121,11 +149,15 @@ struct Page {
    root:    Arc<Mutex<NodeData>>,
    /// Set when the plugin opened the page as a dialog.
    dialog:  Option<Dialog>,
+   /// Set when the plugin opened it as a floating panel with a header tree.
+   header:  Option<Arc<Mutex<NodeData>>>,
    /// The node behind each key of the last drawing.
    keys:    BTreeMap<u32, Weak<Mutex<NodeData>>>,
+   /// Whether it changed since that drawing.
+   stale:   bool,
 }
 
-struct Dialog {
+pub(crate) struct Dialog {
    subtitle: Option<String>,
    size:     DialogSize,
    footer:   Option<Arc<Mutex<NodeData>>>,
@@ -144,6 +176,7 @@ impl Page {
                footer:   dialog.footer.as_ref().map(|footer| draw(footer, keys)),
             }
          }),
+         header: self.header.as_ref().map(|header| draw(header, keys)),
       }
    }
 
@@ -156,6 +189,9 @@ impl Page {
          .and_then(|dialog| dialog.footer.as_ref())
       {
          lock(footer).page = None;
+      }
+      if let Some(header) = &self.header {
+         lock(header).page = None;
       }
    }
 }
@@ -181,6 +217,12 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             selected: data.typed.clone().or_else(|| select.selected.clone()),
          }
       },
+      Made::Tabs(select) => {
+         PageKind::Tabs {
+            entries:  entries(select),
+            selected: data.typed.clone().or_else(|| select.selected.clone()),
+         }
+      },
       Made::Radio(select) => {
          PageKind::Radio {
             entries:  entries(select),
@@ -199,6 +241,20 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             color: badge.color,
          }
       },
+      &Made::ColorPicker(color, revision) => PageKind::ColorPicker { color, revision },
+      Made::ColorSwatches(swatches, revision) => {
+         PageKind::ColorSwatches {
+            color:    swatches.color,
+            default:  swatches.default,
+            presets:  swatches.presets.clone(),
+            revision: *revision,
+         }
+      },
+      Made::Markup(text) => PageKind::Markup(text.clone()),
+      Made::HoverRow => PageKind::HoverRow,
+      &Made::Panes { width, height } => PageKind::Panes { width, height },
+      Made::ContextMenu => PageKind::ContextMenu,
+      &Made::ServerIcon(guild, size) => PageKind::ServerIcon { guild, size },
       Made::Slider(slider) => {
          // The platform keeps the user's drag, so the value is the
          // plugin's: a platform moves the knob only when it changes.
@@ -207,16 +263,27 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             max:   slider.max,
             step:  slider.step,
             value: slider.value.clamp(slider.min, slider.max),
-            marks: slider
-               .marks
-               .iter()
-               .map(|mark| {
-                  SliderMark {
-                     value: mark.value,
-                     label: mark.label.clone(),
-                  }
-               })
-               .collect(),
+            marks: marks(slider),
+         }
+      },
+      Made::Range(range) => {
+         // What the drag last reported, until `update-range` replaces it.
+         let (low, high) = data
+            .typed
+            .as_deref()
+            .and_then(|pair| pair.split_once(','))
+            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
+            // A span wide enough to overflow reports NaN, which clamp below
+            // would panic on.
+            .filter(|&(low, high): &(f32, f32)| low.is_finite() && high.is_finite())
+            .unwrap_or((range.low, range.high));
+         let low = low.clamp(range.min, range.max);
+         PageKind::Range {
+            min:    range.min,
+            max:    range.max,
+            step:   range.step,
+            low,
+            high:   high.clamp(low, range.max),
          }
       },
       Made::Progress(progress) => {
@@ -238,6 +305,19 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
    }
+}
+
+fn marks(slider: &ui::Slider) -> Vec<SliderMark> {
+   slider
+      .marks
+      .iter()
+      .map(|mark| {
+         SliderMark {
+            value: mark.value,
+            label: mark.label.clone(),
+         }
+      })
+      .collect()
 }
 
 fn entries(select: &ui::Select) -> Vec<SelectEntry> {
@@ -381,35 +461,61 @@ fn root_of(node: &Arc<Mutex<NodeData>>) -> Arc<Mutex<NodeData>> {
    }
 }
 
-/// Redraws the page `node` is on, if it is on one.
+/// Has the page `node` is on, if it is on one, drawn again by [`flush`].
 pub(crate) fn redraw(node: &Arc<Mutex<NodeData>>) {
    let root = root_of(node);
    let Some(id) = lock(&root).page else {
       return;
    };
-   let mut pages = lock(&PAGES);
-   let Some(page) = pages.get_mut(&id) else {
+   if let Some(page) = lock(&PAGES).get_mut(&id) {
+      page.stale = true;
+   }
+}
+
+/// Draws `session`'s pages that changed since its store was last let go, once
+/// each however many changes a guest call made. Called while the store is
+/// still held, so an older drawing can't land after a newer one.
+pub(crate) fn flush(session: &Arc<Session>) {
+   let Some(platform) = crate::platform() else {
       return;
    };
-   let mut keys = BTreeMap::new();
-   let spec = page.spec(&mut keys);
-   page.keys = keys;
-   drop(pages);
-   if let Some(platform) = crate::platform() {
+   let changed = lock(&PAGES)
+      .iter_mut()
+      .filter(|(_, page)| page.stale && std::ptr::eq(page.session.as_ptr(), Arc::as_ptr(session)))
+      .map(|(id, page)| {
+         page.stale = false;
+         let mut keys = BTreeMap::new();
+         let spec = page.spec(&mut keys);
+         page.keys = keys;
+         (*id, spec)
+      })
+      .collect::<Vec<_>>();
+   for (id, spec) in changed {
       platform.update_page(id, &spec);
    }
 }
 
+/// Where a page's tree is put on screen.
+pub(crate) enum How<'a> {
+   /// A page of its own.
+   Page,
+   /// That tab's page on the user's profile.
+   Tab(&'a WasmTab, u64),
+   Dialog(Dialog),
+   /// A floating panel over Discord's own window, with a header tree drawn
+   /// beside its collapse and close controls. Desktop only.
+   Floating(crate::platform::FloatingPanelLook, Option<Arc<Mutex<NodeData>>>),
+}
+
 impl Guest {
-   /// Shows `root`'s tree as a page of its own, or with `tab` as that tab's
-   /// page on the user's profile.
+   /// Shows `root`'s tree the way `how` asks.
    pub(crate) fn show_page(
       &mut self,
       title: String,
       root: &Resource<Node>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show(title, root, None, tab)
+      self.show(title, root, how)
    }
 
    /// Shows `root`'s tree as a dialog, with `footer`'s buttons in its footer.
@@ -425,11 +531,14 @@ impl Guest {
          size: dialog.size.into(),
          footer,
       };
-      self.show(dialog.title, root, Some(shown), None)
+      self.show(dialog.title, root, How::Dialog(shown))
    }
 
    /// A tree no page shows and no node holds, which a page can show.
-   fn free_tree(&self, node: &Resource<Node>) -> Result<Arc<Mutex<NodeData>>, ui::UiError> {
+   pub(crate) fn free_tree(
+      &self,
+      node: &Resource<Node>,
+   ) -> Result<Arc<Mutex<NodeData>>, ui::UiError> {
       let tree = Arc::clone(
          &self
             .table
@@ -447,13 +556,22 @@ impl Guest {
       &mut self,
       title: String,
       root: &Resource<Node>,
-      dialog: Option<Dialog>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.free_tree(root)?;
-      if let Some(footer) = dialog.as_ref().and_then(|dialog| dialog.footer.as_ref())
-         && Arc::ptr_eq(footer, &tree)
+      let (dialog, header, how) = match how {
+         How::Dialog(dialog) => (Some(dialog), None, How::Page),
+         How::Floating(look, header) => (None, header, How::Floating(look, None)),
+         how => (None, None, how),
+      };
+      // Neither the footer nor the header may be the root as well: the page
+      // would hold the same nodes twice and draw them in two places.
+      let footer = dialog.as_ref().and_then(|dialog| dialog.footer.as_ref());
+      if footer
+         .into_iter()
+         .chain(&header)
+         .any(|other| Arc::ptr_eq(other, &tree))
       {
          return Err(ui::UiError::WrongKind);
       }
@@ -463,7 +581,9 @@ impl Guest {
          title,
          root: Arc::clone(&tree),
          dialog,
+         header,
          keys: BTreeMap::new(),
+         stale: false,
       };
       let mut keys = BTreeMap::new();
       let spec = page.spec(&mut keys);
@@ -475,10 +595,14 @@ impl Guest {
       {
          lock(footer).page = Some(id);
       }
+      if let Some(header) = &page.header {
+         lock(header).page = Some(id);
+      }
       lock(&PAGES).insert(id, Page { keys, ..page });
-      let shown = match tab {
-         Some((tab, user)) => platform.show_tab(tab, user, id, &spec),
-         None => platform.open_page(id, &spec),
+      let shown = match how {
+         How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
+         How::Page | How::Dialog(_) => platform.open_page(id, &spec),
+         How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
       };
       if let Err(refused) = shown {
          let page = lock(&PAGES).remove(&id);
@@ -492,6 +616,10 @@ impl Guest {
          .push(Mounted::page(id))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
+}
+
+pub(crate) fn is_open(id: u64) -> bool {
+   lock(&PAGES).contains_key(&id)
 }
 
 /// Forgets page `id`, closing it on screen when the plugin asked.
@@ -513,9 +641,11 @@ pub fn event(id: u64, event: PageEvent) {
          return;
       };
       let node = match &event {
-         PageEvent::Pressed(key) | PageEvent::Toggled(key, _) | PageEvent::Typed(key, _) => {
-            page.keys.get(key).and_then(Weak::upgrade)
-         },
+         PageEvent::Pressed(key)
+         | PageEvent::Toggled(key, _)
+         | PageEvent::Typed(key, _)
+         | PageEvent::Picked { node: key, .. }
+         | PageEvent::Dragged { node: key, .. } => page.keys.get(key).and_then(Weak::upgrade),
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
       };
       let session = page.session.clone();
@@ -534,6 +664,7 @@ pub fn event(id: u64, event: PageEvent) {
    let mut data = lock(&node);
    let tag = data.tag;
    let mut select = data.made.picks();
+   let mut pick = None;
    let ui_event = match event {
       PageEvent::Pressed(_) => UiEvent::Press,
       PageEvent::Toggled(_, on) => {
@@ -545,6 +676,27 @@ pub fn event(id: u64, event: PageEvent) {
          UiEvent::Toggled(on)
       },
       PageEvent::Typed(_, text) => {
+         data.typed = Some(text.clone());
+         UiEvent::Input(text)
+      },
+      PageEvent::Picked {
+         color, revision, ..
+      } => {
+         pick = Some((Arc::clone(&node), color, revision));
+         UiEvent::Input(format!("#{color:06x}"))
+      },
+      PageEvent::Dragged {
+         low, high, scale, ..
+      } => {
+         let Made::Range(range) = &data.made else {
+            return;
+         };
+         // Dropped rather than clamped: the pair is in a scale this node no
+         // longer has.
+         if scale != [range.min.to_bits(), range.max.to_bits(), range.step.to_bits()] {
+            return;
+         }
+         let text = format!("{low},{high}");
          data.typed = Some(text.clone());
          UiEvent::Input(text)
       },
@@ -563,6 +715,13 @@ pub fn event(id: u64, event: PageEvent) {
    let place = place_here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
+         // A plugin update can overtake a queued pick. Validate while holding
+         // the plugin store, immediately before the callback.
+         if let Some((node, color, revision)) = pick
+            && !lock(&node).made.pick_color(color, revision)
+         {
+            return Ok(());
+         }
          if let Some(node) = feedback {
             redraw(&node);
          }
@@ -572,4 +731,13 @@ pub fn event(id: u64, event: PageEvent) {
          }
       })
    }));
+}
+
+#[test]
+fn a_queued_pick_cannot_overwrite_a_newer_color() {
+   let mut made = Made::ColorPicker(0xAB_CDEF, 2);
+   assert!(!made.pick_color(0, 1));
+   assert!(matches!(made, Made::ColorPicker(0xAB_CDEF, 2)));
+   assert!(made.pick_color(0x12_3456, 2));
+   assert!(matches!(made, Made::ColorPicker(0x12_3456, 2)));
 }

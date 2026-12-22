@@ -195,7 +195,7 @@ fn home(
       return first
          .callers()
          .filter(|func| {
-            let calls = func.calls();
+            let calls = calls_or_loads(ix, func);
             func.start != friend_requests
                && sources.iter().all(|source| calls.contains(source))
                && tallied(func)
@@ -222,6 +222,22 @@ fn home(
             .map(|func| home(func, FriendRequests::Called))
             .map_err(|_| err)
       })
+}
+
+/// What `func` calls, and the code its loads of a pointer slot reach, since
+/// Linux 2.0.101557's Home count loads one callee into a register for a loop.
+fn calls_or_loads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+   let mut calls = func.calls();
+   calls.extend(func.steps().iter().filter_map(|step| {
+      match step.op {
+         Op::Global {
+            target,
+            store: false,
+         } => ix.image.read_usize(target),
+         _ => None,
+      }
+   }));
+   calls
 }
 
 /// What `func` calls while its first argument register still holds the store

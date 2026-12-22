@@ -18,6 +18,10 @@ Property and at-rule names are read in any case, IDs, type names and font famili
 
 A mistake costs what it costs in CSS: the declaration, rule or at-rule is left out and the rest loads. What is over a limit is left out the same way. Each is logged as `element rules: <file>: line <n>: <why>`. A test in `crates/themes/src/elements/mod.rs` holds the tables below to the reader.
 
+## Finding IDs
+
+The debug shell records the IDs of the containers Discord lays out, and DevTools' Elements tab shows them as a tree. `POST /themes/elements` with `{"record": true}` starts a recording and `{"record": false}` stops it, keeping what it saw; `"reset": true` forgets that. `GET /themes/elements` lists each ID path seen (`path`, the IDs from the window's root down, the container's own last as `id`) with how many times it was laid out, most often first, up to 4096 of them. `POST /themes/elements/light` with `{"path": [...]}` paints every container laid out at that path red until `{"path": null}`. Both put in the container layout hook element rules use, on the platforms they run on, and only while they last; `supported` is `false` where that hook is not there. IDs are Discord's and can change with an update.
+
 ## Selectors
 
 | Selector | Read | |
@@ -25,6 +29,7 @@ A mistake costs what it costs in CSS: the declaration, rule or at-rule is left o
 | `#dm-list #dm` | yes | an ID anywhere under another |
 | `#app-body > #sidebar-nav` | yes | directly under: a container or component between them is a level |
 | `#a, #b` | yes | |
+| `#a #\{\}` | yes | a `\` takes the next character as part of the ID, so `#\{\}` is the ID `{}`; a hex escape such as `\7B` is refused |
 | `#chat-row-*`, `#list > * > #row` | yes | `*` in a name is any run of characters, and alone any name; `div` is any container |
 | `Avatar > div`, `mana_gpui::components::avatar::Avatar > div` | yes | a type name by its last part or whole, never the last part |
 | `div`, `div[id]`, `div:not([id])` | yes | any container, one with an ID, one without |
@@ -65,9 +70,14 @@ A mistake costs what it costs in CSS: the declaration, rule or at-rule is left o
 | `display: flex` | no | an element is flex or block as Discord made it |
 | `flex-direction: column`, `align-items: center`, `align-self: flex-end`, `justify-content: space-between` | yes | on a container, with CSS's keywords |
 | `align-items: middle` | no | |
+| `flex-wrap: wrap` | yes | on a container: `nowrap`, `wrap` or `wrap-reverse` |
+| `flex-grow: 1`, `flex-shrink: 0` | yes | on a container, a number from 0 to 1000; `flex-grow` on a build whose style has it |
+| `row-gap: 4px`, `column-gap: 8px`, `gap: 4px 8px` | yes | `gap`'s two values are the row gap, then the column gap |
 | `opacity: 0.5` | yes | |
 | `opacity: 50%` | no | a number from 0 to 1 |
 | `overflow: visible` | yes | `visible`, `clip` or `hidden` |
+| `overflow-x: hidden`, `overflow-y: clip`, `overflow: hidden visible` | yes | `overflow`'s two values are x, then y |
+| `overflow: scroll` | no | |
 | `content: "chat"`, `content: ""` | yes | on `::before` and `::after`, which are added only with one: up to 200 bytes, in `#x`'s font and color unless they set their own |
 | `font-family: "DM Mono"`, `font-size: 16px`, `font-weight: 500`, `line-height: 16px` | yes | on `::before` and `::after`, their text; on a container they reach none of Discord's text, which brings its own font, so change a family everywhere with `@font-face` |
 | `line-height: 1.5` | no | write px |

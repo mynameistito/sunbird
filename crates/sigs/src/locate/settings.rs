@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use phoenix_hook::image::Format;
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
 
 use crate::{
    Found,
@@ -22,10 +25,12 @@ use crate::{
       },
    },
    locate::{
+      CodePatch,
       abi::{
          Abi,
          Arg,
       },
+      arm64_b,
       stack_arity,
       vec_push::{
          InlineSite,
@@ -214,6 +219,84 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
       1..=4 => Ok(found),
       count => Err(format!("settings visibility guard matched {count} times")),
    }
+}
+
+/// `is_page_visible` compiled as a tree of compares, as arm64 2.0.101557
+/// builds it, and the branches that make its last gated page always visible.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct VisibilityTree {
+   pub page:    u8,
+   pub patches: Vec<CodePatch>,
+}
+
+/// [`VisibilityTree`] where [`settings_visibility`] finds no range guard.
+///
+/// The function compares the page with each gated page and returns a flag
+/// for those, else `true` from a `mov w, #1` block. The last gated page is
+/// the highest compared, and each `cmp page, #last; b.ne visible` becomes a
+/// `b visible`, so it no longer reaches its flag.
+pub fn settings_visibility_tree(ix: &Index<'_>) -> Found<VisibilityTree> {
+   const OPENS: usize = 8;
+   const MOST: usize = 0x200;
+   const PAGES: std::ops::RangeInclusive<u64> = 9..=40;
+   const GATED: usize = 6;
+   let compares = |steps: &[Step]| {
+      steps
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Cmp { value, .. } if PAGES.contains(&value) => Some(value),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>()
+   };
+   let trees = ix
+      .heads(OPENS, |head| !compares(head).is_empty())
+      .into_iter()
+      .filter(|func| func.size() <= MOST && func.calls().is_empty())
+      .filter_map(|func| {
+         let steps = func.steps();
+         let mut pages = compares(&steps);
+         pages.sort_unstable();
+         pages.dedup();
+         let &last = pages.last().filter(|_| pages.len() >= GATED)?;
+         // The visible block sets the result to 1 and joins the return.
+         let visible = |target: usize| {
+            steps.iter().position(|step| step.at == target).is_some_and(|at| {
+               matches!(steps[at].op, Op::Imm { value: 1, .. })
+                  && matches!(steps.get(at + 1).map(|step| step.op), Some(Op::Jump(_)))
+            })
+         };
+         let sites = steps
+            .windows(2)
+            .filter(|pair| matches!(pair[0].op, Op::Cmp { value, .. } if value == last))
+            .filter_map(|pair| {
+               match (pair[1].op, pair[1].native) {
+                  (Op::Branch(target), Native::Arm64(Insn::BCond { cond: 1, .. }))
+                     if visible(target) =>
+                  {
+                     Some((pair[1].at, target))
+                  },
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>();
+         let page = u8::try_from(last).ok()?;
+         (!sites.is_empty()).then_some((page, sites))
+      })
+      .collect::<Vec<_>>();
+   let [(page, sites)] = &trees[..] else {
+      return Err(format!("settings visibility tree matched {} times", trees.len()));
+   };
+   let patches = sites
+      .iter()
+      .map(|&(site, target)| CodePatch::at(ix, site, &arm64_b(site, target)?.to_le_bytes()))
+      .collect::<Found<Vec<_>>>()?;
+   Ok(VisibilityTree {
+      page: *page,
+      patches,
+   })
 }
 
 /// `(dst, imm)` for `dst = src - imm` in 32 bits: `lea r32, [r - imm]` or
@@ -592,11 +675,12 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
    let (sidebar, steps, row, push) = sidebar_render(ix)?;
    let push = VecPush::decode(ix, push)?;
    let entry_size = push.size();
-   // Flattened, and on arm64 ELF builds the store may trail the address by a
-   // few steps (an outlined stub's moves, or loads scheduled between).
+   // Flattened, and on arm64 ELF and PE builds the store may trail the
+   // address by a few steps (an outlined stub's moves, or stores scheduled
+   // between, 7 of them on Windows 2.0.101557).
    let row_steps = ix.func(row)?.flat_steps();
    let reach = if ix.isa == crate::index::Isa::Aarch64 && ix.image.function_starts.is_none() {
-      6
+      8
    } else {
       1
    };
@@ -634,7 +718,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
    } else {
       3
    };
-   let selected = steps
+   let mut selected = steps
       .iter()
       .enumerate()
       .filter(|(_, step)| {
@@ -655,6 +739,14 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
          })
       })
       .collect::<Vec<_>>();
+   // macOS x86-64 2.0.101557 also maps the page through a lookup table for
+   // another use, where the selected-page map only compares.
+   if selected.len() > 1 {
+      selected.retain(|&(map, ..)| {
+         ix.func(map)
+            .is_ok_and(|func| !func.steps().iter().any(|step| matches!(step.op, Op::Addr { .. })))
+      });
+   }
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
    ROW.check(ix, "settings row", row)?;
    Ok(SidebarRows {
@@ -1337,7 +1429,7 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
    siblings.sort_unstable();
    siblings.dedup();
 
-   let delete_beside = |sibling: Func<'ix>| -> Option<Vec<usize>> {
+   let delete_beside = |sibling: Func<'ix>, any_remove: bool| -> Option<Vec<usize>> {
       let calls = sibling.calls();
       let overlap = shared
          .iter()
@@ -1347,41 +1439,55 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
          return None;
       }
       let lock = *calls.first()?;
-      let (remove, callers) = calls
+      let mut removes = calls
          .iter()
          .filter_map(|callee| Some((*callee, parents.get(callee)?)))
          .filter(|(_, callers)| callers.len() > 2)
-         .min_by_key(|(_, callers)| callers.len())?;
-      let until = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
-      let last = *calls[..until(&calls)?].last()?;
-      let deletes = callers
-         .iter()
-         .filter(|func| func.start != handler.start && func.start != sibling.start)
-         .filter(|func| {
-            let calls = func.calls();
-            calls.first() == Some(&lock)
-               && until(&calls).is_some_and(|until| calls[..until].contains(&last))
-         })
-         .map(|func| func.start)
          .collect::<Vec<_>>();
-      (!deletes.is_empty()).then_some(deletes)
+      removes.sort_by_key(|(remove, callers)| (callers.len(), *remove));
+      removes.dedup_by_key(|(remove, _)| *remove);
+      // macOS x86-64 2.0.101557 has the sibling call another shared callee
+      // with fewer callers that the delete doesn't, so the last tier tries the
+      // next ones too.
+      removes.truncate(if any_remove { removes.len() } else { 1 });
+      removes.into_iter().find_map(|(remove, callers)| {
+         let until = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
+         let last = *calls[..until(&calls)?].last()?;
+         let deletes = callers
+            .iter()
+            .filter(|func| func.start != handler.start && func.start != sibling.start)
+            .filter(|func| {
+               let calls = func.calls();
+               calls.first() == Some(&lock)
+                  && until(&calls).is_some_and(|until| calls[..until].contains(&last))
+            })
+            .map(|func| func.start)
+            .collect::<Vec<_>>();
+         (!deletes.is_empty()).then_some(deletes)
+      })
    };
-   let found_in = |siblings: &[usize]| {
-      let beside = |start| Some((start, delete_beside(ix.func(start).ok()?)?));
+   let found_in = |siblings: &[usize], any_remove: bool| {
+      let beside = |start| Some((start, delete_beside(ix.func(start).ok()?, any_remove)?));
       siblings.iter().filter_map(|&start| beside(start)).collect::<Vec<_>>()
    };
-   let mut found = found_in(&siblings);
+   let mut found = found_in(&siblings, false);
    if found.is_empty() {
-      found = found_in(&wider_siblings(handler.start, &parents, &siblings));
+      found = found_in(&wider_siblings(handler.start, &parents, &siblings, 3), false);
    }
    if found.is_empty() {
       // 100825 on macOS calls the removal straight from the handler, the
       // store's delete and the channel's, so each finds the other beside it.
-      found = found_in(&paired_siblings(handler.start, &parents));
+      found = found_in(&paired_siblings(handler.start, &parents), false);
       found.retain(|&(sibling, _)| {
          ix.func(sibling)
             .is_ok_and(|func| delete_ids(ix, &func).takes_message())
       });
+   }
+   if found.is_empty() {
+      // macOS x86-64 2.0.101557's sibling calls only two of the shared
+      // callees, so only one delete beside a sibling taking the message counts.
+      found = found_in(&wider_siblings(handler.start, &parents, &siblings, 2), true);
+      lone_deletes(ix, &mut found);
    }
    let (sibling, deletes) = match found.as_slice() {
       [(sibling, deletes)] => (*sibling, deletes),
@@ -1433,12 +1539,35 @@ fn copies(ix: &Index<'_>, delete: &Func<'_>) -> Found<Vec<usize>> {
    Ok(deletes)
 }
 
-/// Callers of at least 3 of the handler's shared callees, past `siblings`.
+/// Keeps the siblings taking the message with one delete beside them, past
+/// the pairs that each find the other as their delete, as two of the store's
+/// other siblings do. The store's delete is no sibling of its own.
+fn lone_deletes(ix: &Index<'_>, found: &mut Vec<(usize, Vec<usize>)>) {
+   found.retain(|(sibling, deletes)| {
+      deletes.len() == 1
+         && ix
+            .func(*sibling)
+            .is_ok_and(|func| delete_ids(ix, &func).takes_message())
+   });
+   let mutual = found
+      .iter()
+      .filter(|(sibling, deletes)| {
+         found
+            .iter()
+            .any(|(other, back)| deletes.contains(other) && back.contains(sibling))
+      })
+      .map(|&(sibling, _)| sibling)
+      .collect::<Vec<_>>();
+   found.retain(|(sibling, _)| !mutual.contains(sibling));
+}
+
+/// Callers of at least `least` of the handler's shared callees, past `siblings`.
 /// Newer builds call the once-unique callee from elsewhere too.
 fn wider_siblings(
    handler: usize,
    parents: &HashMap<usize, Funcs<'_>>,
    siblings: &[usize],
+   least: usize,
 ) -> Vec<usize> {
    let mut counts = HashMap::<usize, usize>::new();
    for func in parents.values().flat_map(Funcs::iter) {
@@ -1448,7 +1577,7 @@ fn wider_siblings(
    }
    let mut wider = counts
       .into_iter()
-      .filter(|&(start, count)| count >= 3 && !siblings.contains(&start))
+      .filter(|&(start, count)| count >= least && !siblings.contains(&start))
       .map(|(start, _)| start)
       .collect::<Vec<_>>();
    wider.sort_unstable();
@@ -1480,6 +1609,35 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
    let registry = ix.registry()?;
    let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
    optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
+}
+
+/// Discord's settings setter, `fn(sret, client, key, key_len, value)`.
+///
+/// Phoenix split edits out of `ops/settings.rs`. In either file, the setter has
+/// several callers and calls one helper dozens of times: each dotted-key branch
+/// validates its value and calls the same apply helper.
+pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
+   const CALLERS: usize = 4;
+   const REPEATS: usize = 50;
+
+   let mut found = Vec::new();
+   let sources = ["ops/settings.rs", "ops/settings/edits.rs"];
+   for func in sources.into_iter().flat_map(|path| ix.source(path)) {
+      if func.callers().len() < CALLERS {
+         continue;
+      }
+      let mut counts = HashMap::<usize, usize>::new();
+      for (_, callee) in func.calls_at() {
+         *counts.entry(callee).or_default() += 1;
+      }
+      if counts.values().copied().max().unwrap_or(0) >= REPEATS {
+         found.push(func.start);
+      }
+   }
+   let setter = only(found, "user settings setter")?;
+   Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
+      .check(ix, "user settings setter", setter)?;
+   Ok(setter)
 }
 
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.

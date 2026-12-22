@@ -253,7 +253,7 @@ pub fn vm() -> *mut JavaVM {
          }
       }
       if symbol.is_null() {
-         symbol = art_symbol(b"JNI_GetCreatedJavaVMs");
+         symbol = library_symbol(b"libart.so", b"JNI_GetCreatedJavaVMs");
          if symbol.is_null() {
             return ptr::null_mut();
          }
@@ -270,17 +270,19 @@ pub fn vm() -> *mut JavaVM {
    }
 }
 
-/// The address of `name` in the loaded `libart.so`, read from its dynamic
-/// symbol table, or null.
+/// The address of `name` in a loaded library named `library` (matched by exact
+/// name or `/<library>` suffix), read from its dynamic symbol table, or null.
 ///
 /// Before Android 12 (API 31) `libnativehelper.so` is not a public library
-/// and libart lives outside the app's linker namespace, so neither `dlsym`
-/// nor `dlopen` reaches `JNI_GetCreatedJavaVMs`. `dl_iterate_phdr` still
-/// reports every loaded library, whatever its namespace.
-fn art_symbol(name: &'static [u8]) -> *mut c_void {
-   struct Search {
-      name:  &'static [u8],
-      found: Option<usize>,
+/// and libart lives outside the app's linker namespace, and a loader loaded
+/// from another package lives outside the app's namespace too, so neither
+/// `dlsym` nor `dlopen` reaches symbols across namespaces. `dl_iterate_phdr`
+/// still reports every loaded library, whatever its namespace.
+pub fn library_symbol(library: &[u8], name: &[u8]) -> *mut c_void {
+   struct Search<'a> {
+      library: &'a [u8],
+      name:    &'a [u8],
+      found:   Option<usize>,
    }
 
    unsafe extern "C" fn visit(
@@ -290,22 +292,30 @@ fn art_symbol(name: &'static [u8]) -> *mut c_void {
    ) -> c_int {
       // SAFETY: the loader passes a valid record, and `out` is the Search
       // below.
-      let (info, search) = unsafe { (&*info, &mut *out.cast::<Search>()) };
-      // SAFETY: dlpi_name is NUL-terminated when present.
-      if info.dlpi_name.is_null()
-         || !unsafe { CStr::from_ptr(info.dlpi_name) }
-            .to_bytes()
-            .ends_with(b"/libart.so")
-      {
+      let (info, search) = unsafe { (&*info, &mut *out.cast::<Search<'_>>()) };
+      if info.dlpi_name.is_null() {
          return 0;
       }
-      // SAFETY: libart stays loaded for the life of the process, and the
-      // loader reported its headers.
+      // SAFETY: dlpi_name is NUL-terminated when present.
+      let path = unsafe { CStr::from_ptr(info.dlpi_name) }.to_bytes();
+      let matched = path == search.library
+         || path
+            .strip_suffix(search.library)
+            .is_some_and(|prefix| prefix.ends_with(b"/"));
+      if !matched {
+         return 0;
+      }
+      // SAFETY: the matched library stays loaded for the life of the process,
+      // and the loader reported its headers.
       search.found = unsafe { dynamic_symbol(info, search.name) };
-      1
+      c_int::from(search.found.is_some())
    }
 
-   let mut search = Search { name, found: None };
+   let mut search = Search {
+      library,
+      name,
+      found: None,
+   };
    // SAFETY: `visit` only touches `search` through the pointer it is handed.
    unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut search).cast()) };
    search

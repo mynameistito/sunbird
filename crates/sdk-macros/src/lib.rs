@@ -50,9 +50,11 @@ enum Grant {
    DiscordRead,
    DiscordWrite,
    Http,
+   Files,
    Messages,
    Native,
    GatewaySend,
+   GlobalShortcuts,
 }
 
 impl Grant {
@@ -63,14 +65,16 @@ impl Grant {
          "discord_read" => Ok(Self::DiscordRead),
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
+         "files" => Ok(Self::Files),
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
+         "global_shortcuts" => Ok(Self::GlobalShortcuts),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, files, \
+                messages, native, gateway_send, global_shortcuts",
             ))
          },
       }
@@ -83,9 +87,11 @@ impl Grant {
          Self::DiscordRead => "with-discord-read",
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
+         Self::Files => "with-files",
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",
+         Self::GlobalShortcuts => "with-global-shortcuts",
       }
    }
 }
@@ -112,6 +118,10 @@ struct Manifest {
    unlisted:    bool,
    #[serde(skip_serializing_if = "Option::is_none")]
    min_sunbird: Option<String>,
+   /// The oldest Discord build it runs on, by the UTC day its source was
+   /// committed.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   min_discord: Option<String>,
    /// Offers a restart after its switch or settings change.
    #[serde(skip_serializing_if = "std::ops::Not::not")]
    restart:     bool,
@@ -159,6 +169,16 @@ impl Parse for Plugin {
                manifest.platform = Some(values.iter().map(LitStr::value).collect());
             },
             "min_sunbird" => manifest.min_sunbird = Some(input.parse::<LitStr>()?.value()),
+            "min_discord" => {
+               let date = input.parse::<LitStr>()?;
+               if !is_day(&date.value()) {
+                  return Err(syn::Error::new(
+                     date.span(),
+                     "min_discord is the UTC day Discord's source was committed, \"YYYY-MM-DD\"",
+                  ));
+               }
+               manifest.min_discord = Some(date.value());
+            },
             "warning" => manifest.warning = Some(input.parse::<LitStr>()?.value()),
             "enabled" => manifest.enabled = Some(input.parse::<LitBool>()?.value),
             "unlisted" => manifest.unlisted = input.parse::<LitBool>()?.value,
@@ -169,7 +189,7 @@ impl Parse for Plugin {
                return Err(syn::Error::new(
                   key.span(),
                   "expected tags, settings, grants, description, version, author, enabled, \
-                   platform, warning, unlisted, restart or min_sunbird",
+                   platform, warning, unlisted, restart, min_sunbird or min_discord",
                ));
             },
          }
@@ -184,6 +204,23 @@ impl Parse for Plugin {
          tags,
          settings,
       })
+   }
+}
+
+/// Whether `date` is a `YYYY-MM-DD` day, which the runtime compares as text.
+fn is_day(date: &str) -> bool {
+   let number = |part: &str, len: usize| {
+      (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+         .then(|| part.parse::<u16>().ok())
+         .flatten()
+   };
+   match date.split('-').collect::<Vec<_>>()[..] {
+      [year, month, day] => {
+         number(year, 4).is_some()
+            && number(month, 2).is_some_and(|month| (1..=12).contains(&month))
+            && number(day, 2).is_some_and(|day| (1..=31).contains(&day))
+      },
+      _ => false,
    }
 }
 
@@ -390,6 +427,65 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "click-handler",
+         grant:   None,
+         methods: &["message_clicked"],
+         items:   quote! {
+            /// Whether this plugin takes a click on `message` from Discord.
+            fn message_clicked(_tag: Tag, _message: &#imports::entities::Message) -> bool {
+               false
+            }
+         },
+         forward: quote! {
+            impl #handlers::click_handler::Guest for SunbirdExports {
+               fn message_clicked(tag: u32, message: &#imports::entities::Message) -> bool {
+                  Tag::try_from(tag)
+                     .is_ok_and(|tag| <#ty as Plugin>::message_clicked(tag, message))
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "lens-handler",
+         grant:   None,
+         methods: &["lens_changed"],
+         items:   quote! {
+            /// The zoom and size the wheel left the lens of
+            /// `add_image_lens` at, as the press on the picture ended.
+            async fn lens_changed(_tag: Tag, _zoom: f64, _size: f64) {}
+         },
+         forward: quote! {
+            impl #handlers::lens_handler::Guest for SunbirdExports {
+               async fn lens_changed(tag: u32, zoom: f64, size: f64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::lens_changed(tag, zoom, size).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "edited-handler",
+         grant:   None,
+         methods: &["edited_clicked"],
+         items:   quote! {
+            /// A left click on the "(edited)" mark of message `message`,
+            /// after `add_edited_click`.
+            async fn edited_clicked(_tag: Tag, _message: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::edited_handler::Guest for SunbirdExports {
+               async fn edited_clicked(tag: u32, message: u64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::edited_clicked(tag, message).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "menu-handler",
          grant:   None,
          methods: &["menu_action_visible", "menu_children", "menu_action"],
@@ -523,6 +619,23 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             impl #handlers::account_handler::Guest for SunbirdExports {
                async fn switched(user: u64) {
                   <#ty as Plugin>::account_switched(user).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "dm-list-handler",
+         grant:   None,
+         methods: &["dm_section"],
+         items:   quote! {
+            /// A click or right click on a DM section header set with `ui::set_dm_list`, or a
+            /// section or DM dragged to a new place in the list.
+            async fn dm_section(_event: #imports::ui::DmSectionEvent) {}
+         },
+         forward: quote! {
+            impl #handlers::dm_list_handler::Guest for SunbirdExports {
+               async fn on_dm_section(event: #imports::ui::DmSectionEvent) {
+                  <#ty as Plugin>::dm_section(event).await;
                }
             }
          },
@@ -977,6 +1090,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    if gateway_send {
       errors.push(quote!(#imports::gateway_send::SendError));
    }
+   if has(|grant| matches!(grant, Grant::Files)) {
+      errors.push(quote!(#imports::files::FileError));
+   }
    let require_http = has(|grant| matches!(grant, Grant::Http)).then(|| {
       quote!(#imports::http::require_grant();)
    });
@@ -1160,7 +1276,11 @@ pub fn tag(input: TokenStream) -> TokenStream {
 /// A plugin's settings page as a struct.
 ///
 /// `bool` fields are switches, `String` fields text (`multiline` or
-/// `secret`), `f64` numbers, and `#[derive(Choice)]` enums selects. Each field
+/// `secret` or `color` for "#rrggbb"), `f64` numbers (add `min`, `max` and
+/// optionally `step` for a slider), and `#[derive(Choice)]` enums selects.
+/// A Vec of choices is a multiselect. A () field is a notice (optionally
+/// `danger`) and needs no default. Sliders, colors, multiselects and notices
+/// require `min_sunbird: "2026.12.19.2012"` or newer. Each field
 /// takes `#[setting(key = "..", title = "..", description = "..", default =
 /// ..)]`, and the key is where the value is saved.
 #[proc_macro_derive(Settings, attributes(setting))]

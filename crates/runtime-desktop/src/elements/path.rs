@@ -100,7 +100,7 @@ impl<'a> Stack<'a> {
       // SAFETY: 24 bytes of the entry, checked above.
       let (ptr, len) = unsafe { SharedString::text_at(entry[at..].as_ptr()) }?;
       let fits = match entry[at] {
-         SharedString::STATIC => self.names.in_image(ptr, len),
+         SharedString::STATIC => self.names.in_image(ptr, len) || crate::gpui::interned(ptr, len),
          _ => true,
       };
       // SAFETY: the `SharedString`'s own bytes while its entry is on the
@@ -110,6 +110,17 @@ impl<'a> Stack<'a> {
       // entry. A pointer a build moved is the risk `ElementLayout::names`
       // guards against.
       (fits && (1..=LONGEST).contains(&len)).then(|| unsafe { slice::from_raw_parts(ptr, len) })
+   }
+
+   /// Every aligned word of the entries, for a number an ID carries.
+   #[cfg(x86_desktop)]
+   pub fn words(&self) -> impl Iterator<Item = u64> + 'a {
+      self
+         .bytes
+         .as_chunks()
+         .0
+         .iter()
+         .map(|&word| u64::from_ne_bytes(word))
    }
 
    pub fn names(&self, from: usize) -> impl Iterator<Item = &'a [u8]> + '_ {

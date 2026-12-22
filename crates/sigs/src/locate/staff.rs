@@ -101,6 +101,106 @@ fn reads(ix: &Index<'_>, steps: &[Step]) -> Vec<Read> {
    out
 }
 
+/// The pairs a reader takes by passing a field of its guard to a shared
+/// reader, which macOS x86-64 2.0.101557 calls in place of reading them.
+fn shared_pairs(
+   ix: &Index<'_>,
+   steps: &[Step],
+   headers: &mut HashMap<usize, isize>,
+) -> Vec<isize> {
+   let x86 = !matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2);
+   let (Some(arg), sp) = (ix.isa.arg(0), usize::from(ix.isa.sp())) else {
+      return Vec::new();
+   };
+   let mut filled = HashMap::<isize, usize>::new();
+   let mut passed = Vec::new();
+   flow::walk(ix.isa, steps, |_, at, regs| {
+      let Op::Call(callee) = at.op else {
+         return;
+      };
+      if let Val::Spilled { slot, bias } = regs[usize::from(arg)]
+         && let Some(&lock) = filled.get(&slot)
+      {
+         passed.push((callee, bias, lock));
+      }
+      for (reg, val) in regs.iter().enumerate() {
+         if let Val::Stack(slot) = *val
+            && reg != sp
+         {
+            filled.insert(slot, callee);
+         }
+      }
+   });
+   let mut tags = Vec::new();
+   for (callee, bias, lock) in passed {
+      let header = *headers.entry(lock).or_insert_with(|| {
+         if x86 && points_at_lock(ix, lock) { LOCK_DATA } else { 0 }
+      });
+      tags.extend(
+         option_pairs(ix, callee, arg)
+            .into_iter()
+            .map(|tag| bias + tag - header)
+            .filter(|&tag| tag > 0),
+      );
+   }
+   tags.sort_unstable();
+   tags.dedup();
+   tags
+}
+
+/// The `Option<u32>` fields of `*arg` a small reader and the functions it
+/// tail-jumps to test as a byte tag and then read: a byte compared with 0 and
+/// the word 8 bytes on. A field also compared with anything above 1 is an
+/// enum's discriminant, not a tag.
+fn option_pairs(ix: &Index<'_>, start: usize, arg: Reg) -> Vec<isize> {
+   const HOPS: usize = 3;
+   const MOST: usize = 0x80;
+   let mut delta = 0;
+   let mut cmps = Vec::new();
+   let mut loads = Vec::new();
+   let mut next = Some(start);
+   for _ in 0..HOPS {
+      let Some(func) = next.take().and_then(|at| ix.func(at).ok()) else {
+         break;
+      };
+      if func.size() > MOST {
+         break;
+      }
+      for step in func.steps() {
+         match step.op {
+            Op::Offset { reg, base, offset } if reg == arg && base == arg => delta += offset,
+            Op::CmpMem {
+               base,
+               offset,
+               size,
+               value,
+            } if base == arg => cmps.push((delta + offset, size, value)),
+            Op::Load {
+               base,
+               offset,
+               size: 4,
+               ..
+            } if base == arg => loads.push(delta + offset),
+            Op::Jump(target) if !(func.start..func.end).contains(&target) => {
+               next = Some(target);
+            },
+            _ if step.writes & 1 << arg != 0 => break,
+            _ => {},
+         }
+      }
+   }
+   cmps
+      .iter()
+      .filter(|&&(tag, size, value)| {
+         size == 1
+            && value == 0
+            && loads.contains(&(tag + 8))
+            && !cmps.iter().any(|&(other, _, value)| other == tag && value > 1)
+      })
+      .map(|&(tag, ..)| tag)
+      .collect()
+}
+
 /// Whether the guard `lock` fills points at the lock itself, so reads through
 /// it land `LOCK_DATA` past the state's fields: it stores into the guard the
 /// register it ran an atomic on.
@@ -429,15 +529,34 @@ fn by_check(ix: &Index<'_>) -> Found<(usize, isize)> {
 /// reader.
 pub fn staff(ix: &Index<'_>) -> Found<Staff> {
    let mut headers = HashMap::new();
-   let mut votes = BTreeMap::<isize, Vec<Func<'_>>>::new();
-   for func in ix.source("ops/experiments.rs") {
-      let steps = func.steps();
-      for tag in pairs(ix, &steps, &reads(ix, &steps), &mut headers) {
-         votes.entry(tag).or_default().push(func);
+   let mut tally = |suffix: &str| {
+      let mut votes = BTreeMap::<isize, Vec<Func<'_>>>::new();
+      for func in ix.source(suffix) {
+         let steps = func.steps();
+         let mut tags = pairs(ix, &steps, &reads(ix, &steps), &mut headers);
+         if tags.is_empty() {
+            tags = shared_pairs(ix, &steps, &mut headers);
+         }
+         for tag in tags {
+            votes.entry(tag).or_default().push(func);
+         }
+      }
+      let mut ranked = votes.into_iter().collect::<Vec<(isize, Vec<Func<'_>>)>>();
+      ranked.sort_by_key(|(_, readers)| std::cmp::Reverse(readers.len()));
+      ranked
+   };
+   let mut ranked = tally("ops/experiments.rs");
+   // 2.0.101557 moved the readers to `ops/experiments/staff_gates.rs`. Alpha
+   // 359211 has that file too, but its readers tie there and only the override
+   // votes below find its pair.
+   if ranked.is_empty() {
+      ranked = tally("ops/experiments/staff_gates.rs");
+      if let [(_, first), (_, second), ..] = &ranked[..]
+         && first.len() == second.len()
+      {
+         ranked.clear();
       }
    }
-   let mut ranked = votes.into_iter().collect::<Vec<(isize, Vec<Func<'_>>)>>();
-   ranked.sort_by_key(|(_, readers)| std::cmp::Reverse(readers.len()));
    let [(tag, readers), rest @ ..] = &ranked[..] else {
       let (offset, check) = match ix.isa {
          Isa::Aarch64 => (by_votes(ix)?, None),

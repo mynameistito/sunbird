@@ -39,18 +39,41 @@ use crate::{
    only,
 };
 
+/// What the builder's animated format calls take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AnimatedTest {
+   /// `(url, len, proxy, proxy_len, flagged) -> bool`, testing the first
+   /// non-empty URL.
+   Pick,
+   /// `(url, len, ext, ext_len) -> bool` with `gif`, after the caller picks
+   /// the URL, and the caller ORs in the animated flag (101557).
+   Extension,
+}
+
+/// How the click wrapper `clickable` takes the renderer's `!playing` flag.
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum ClickFlag {
+   /// `(builder, clickable, captures)`, the captures holding the item second.
+   Byte,
+   /// `(builder, &(&clickable, captures...))`, the item third (101557).
+   Pointer,
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FavoriteMedia {
    pub build:               usize,
-   pub string_from_slice:   usize,
    pub accessory:           usize,
    pub gif_format:          u8,
    pub animated_call:       usize,
    /// The embed media helper's call to the same animated format test, which
    /// decides for linked images.
    pub embed_animated_call: usize,
+   pub animated_test:       AnimatedTest,
    pub render:              usize,
    pub clickable:           usize,
+   pub click_flag:          ClickFlag,
    pub animation:           usize,
    pub item_size:           usize,
    pub url:                 usize,
@@ -297,17 +320,18 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       gif,
    } = media_layout(ix)?;
 
-   let (build, attachment, test) = media_builder(ix, &gif)?;
-   let string_from_slice = string_constructor(ix, attachment)?;
-   let animated_call = animated_check(build, test)?;
-   let embed_animated_call = embed_animated_check(ix, build, test)?;
+   let (build, animated_test) = media_builder(ix, &gif)?;
+   let (animated_call, embed_animated_call) = match animated_test {
+      Ok(test) => (animated_check(build, test)?, embed_animated_check(ix, build, test)?),
+      Err(()) => extension_checks(ix, abi, build)?,
+   };
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated).ok();
    let render = attachment_renderer(ix, animation)?;
    let poster = video
       .as_ref()
       .and_then(|video| poster_star(ix, abi, render, video).ok());
-   let clickable = clickable_wrapper(ix, abi, render)?;
+   let (clickable, click_flag) = clickable_wrapper(ix, abi, render)?;
    let item_size = item_stride(ix, abi, build)?;
    validate_ranges(item_size, &mut [
       (url, 24),
@@ -319,13 +343,17 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    ])?;
    Ok(FavoriteMedia {
       build: build.start,
-      string_from_slice,
       accessory,
       gif_format,
       animated_call,
       embed_animated_call,
+      animated_test: match animated_test {
+         Ok(_) => AnimatedTest::Pick,
+         Err(()) => AnimatedTest::Extension,
+      },
       render,
       clickable,
+      click_flag,
       animation,
       item_size,
       url,
@@ -737,16 +765,21 @@ fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<usize> {
 /// media playing inline get no click to open the viewer. Found in the
 /// renderer's wrapper closure as the call after loading the playback flag's
 /// byte into that argument's register and inverting it with `xor reg, 1`.
-fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
+/// 101557 inlines the wrapper into the closure, which stores the inverted
+/// byte and calls the wrapper's callee with a pointer to it first in the
+/// captures it passes.
+fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, ClickFlag)> {
    let flag = abi.reg(1);
-   let writes = |insn: &Instruction| {
-      insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == flag
+   let writes = |insn: &Instruction, reg: Register| {
+      insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == reg
    };
    let render = ix
       .function(render)
       .ok_or("attachment renderer is not a function")?;
-   let found = render
-      .calls()
+   let mut callees = render.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let found = callees
       .into_iter()
       .filter_map(|callee| {
          let code = ix
@@ -754,7 +787,8 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
             .filter(|func| func.size() <= 1024)
             .and_then(|func| decode(ix, func))?;
          code.iter().enumerate().find_map(|(at, load)| {
-            let loads_byte = writes(load)
+            let reg = load.op0_register().full_register();
+            let loads_byte = load.op0_kind() == OpKind::Register
                && load.op1_kind() == OpKind::Memory
                && load.memory_size().size() == 1
                && matches!(load.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx);
@@ -762,17 +796,34 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
                return None;
             }
             let rest = &code[at + 1..];
-            let invert = rest.iter().position(|i| writes(i) || flow::is_call(i))?;
+            let invert = rest.iter().position(|i| writes(i, reg) || flow::is_call(i))?;
             let inverts = rest[invert].mnemonic() == Mnemonic::Xor
-               && writes(&rest[invert])
+               && writes(&rest[invert], reg)
                && rest[invert].try_immediate(1).is_ok_and(|imm| imm == 1);
             if !inverts {
                return None;
             }
-            // The flag must still be in its register at the next call.
+            // The flag must still be in its register at the next call, or
+            // stored as a byte before it.
+            let stores = |i: &Instruction| {
+               i.mnemonic() == Mnemonic::Mov
+                  && i.op0_kind() == OpKind::Memory
+                  && i.op1_kind() == OpKind::Register
+                  && i.op1_register().full_register() == reg
+                  && i.memory_size().size() == 1
+            };
             let rest = &rest[invert + 1..];
-            let call = rest.iter().position(|i| writes(i) || flow::is_call(i))?;
-            flow::callee(ix, &rest[call])
+            let next = rest
+               .iter()
+               .position(|i| writes(i, reg) || flow::is_call(i) || stores(i))?;
+            if reg == flag && flow::is_call(&rest[next]) {
+               return Some((flow::callee(ix, &rest[next])?, ClickFlag::Byte));
+            }
+            if !stores(&rest[next]) {
+               return None;
+            }
+            let call = rest[next..].iter().position(flow::is_call)?;
+            Some((flow::callee(ix, &rest[next + call])?, ClickFlag::Pointer))
          })
       })
       .collect();
@@ -864,14 +915,18 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
       .any(|at| ix.image.read(at, prefix.len()) == Some(prefix))
 }
 
-/// The media list builder, its callee building an attachment's favorite and
-/// its animated format test. The last two check the URL's extension: up to
+/// The media list builder and its animated format test. The test and the
+/// attachment favorite builder both check the URL's extension: up to
 /// build 2383 each loads `gif`, `webp` and `avif` itself (Windows merges them
 /// into one literal, Linux keeps them apart), while 2498 checks only `gif`, in
 /// one `(url, animated)` helper the favorite builder calls and the test jumps
 /// to after picking the URL. The favorite builder clears its `video` flag. The
-/// builder calls both and names `.gif`.
-fn media_builder<'a>(ix: &'a Index<'a>, gif: &GifLayout) -> Found<(Func<'a>, Func<'a>, usize)> {
+/// builder calls both and names `.gif`. 101557 inlines the test into the
+/// builder, which passes `gif` to an extension helper instead (`Err(())`).
+fn media_builder<'a>(
+   ix: &'a Index<'a>,
+   gif: &GifLayout,
+) -> Found<(Func<'a>, Result<usize, ()>)> {
    let checks = ix
       .literal(b"gif")
       .filter(|func| loads_prefix(ix, func, b"gif"));
@@ -903,18 +958,73 @@ fn media_builder<'a>(ix: &'a Index<'a>, gif: &GifLayout) -> Found<(Func<'a>, Fun
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   let build = attachment
-      .callers()
-      .filter(|func| {
-         loads_prefix(ix, func, b".gif") && func.calls().iter().any(|c| tests.contains(c))
-      })
-      .one("media list builder")?;
+   let builders = || {
+      attachment
+         .callers()
+         .filter(|func| loads_prefix(ix, func, b".gif"))
+   };
+   let Ok(build) = builders()
+      .filter(|func| func.calls().iter().any(|c| tests.contains(c)))
+      .one("media list builder")
+   else {
+      let abi = Abi::of(ix.isa)?;
+      let build = builders()
+         .filter(|func| !extension_calls(ix, abi, func.start).is_empty())
+         .one("media list builder")?;
+      return Ok((build, Err(())));
+   };
    let calls = build.calls();
    let test = tests
       .into_iter()
       .filter(|test| calls.contains(test))
       .collect();
-   Ok((build, attachment, only(test, "animated format check")?))
+   Ok((build, Ok(only(test, "animated format check")?)))
+}
+
+/// The sites in `func` that call a helper with `("gif", 3)` as its third
+/// and fourth arguments, the extension a URL is tested for.
+fn extension_calls(ix: &Index<'_>, abi: Abi, func: usize) -> Vec<usize> {
+   let Some(body) = Body::at(ix, abi, func) else {
+      return Vec::new();
+   };
+   body
+      .flow(ix)
+      .calls
+      .iter()
+      .filter(|call| {
+         let gif = match call.int(2) {
+            Some(Val::Addr(at)) => usize::try_from(at)
+               .ok()
+               .and_then(|at| ix.image.read(at, 3))
+               .is_some_and(|text| text == b"gif"),
+            _ => false,
+         };
+         gif && call.int(3) == Some(Val::Imm(3))
+      })
+      .filter_map(|call| usize::try_from(body.code[call.index].ip()).ok())
+      .collect()
+}
+
+/// The builder's one `gif` extension test for an attachment, and the one in
+/// the embed media helper, which only the builder calls. The item push and
+/// attachment favorite helpers test too and have other callers.
+fn extension_checks(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<(usize, usize)> {
+   let site = only(extension_calls(ix, abi, build.start), "builder gif extension tests")?;
+   let mut callees = build.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let embed = callees
+      .into_iter()
+      .filter(|&callee| {
+         callee != build.start
+            && ix
+               .call_sites(callee)
+               .into_iter()
+               .all(|site| ix.function(site).is_some_and(|func| func.start == build.start))
+      })
+      .flat_map(|callee| extension_calls(ix, abi, callee))
+      .collect();
+   Ok((site, only(embed, "embed gif extension tests")?))
 }
 
 /// Whether `func` stores a cleared `video` flag beside a `GifFavorite`'s width
@@ -980,28 +1090,53 @@ pub struct PosterStar {
    /// `child(cover, node)` where the renderer adds the poster image and play
    /// overlay to the cover after naming it (a star added before them paints
    /// under the image), else the naming call `(node, id, len)` itself.
-   pub cover:         usize,
+   pub cover:        usize,
    /// `() -> node`, a fresh node.
-   pub node_new:      usize,
-   /// `(out, key, len, rc, vtable, node) -> out`: a keyed component around
-   /// the closure in `rc`, holding `node` as its fallback.
-   pub component:     usize,
+   pub node_new:     usize,
+   pub component:    PosterComponent,
    /// `(node, &component) -> node`, moving the component into `node`.
-   pub push:          usize,
-   pub element_size:  usize,
-   /// The accessory context's `clone(out, &context)` and `drop(&mut
-   /// context)`.
-   pub context_clone: usize,
-   pub context_drop:  usize,
-   pub context_size:  usize,
+   pub push:         usize,
+   pub element_size: usize,
+   pub context:      PosterContext,
+}
+
+/// `(out, key, len, rc, vtable, fallback) -> out`. When the constructor
+/// takes a fallback by address, its second word holds the boxed node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PosterComponent {
+   pub build:   usize,
+   pub box_tag: Option<u64>,
+}
+
+/// How a poster's star keeps the accessory context the renderer was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PosterContext {
+   /// The context itself, `size` bytes copied with `clone(out, &context)`
+   /// and released with `drop(&mut context)`.
+   Copied {
+      clone: usize,
+      drop:  usize,
+      size:  usize,
+   },
+   /// A `&dyn _` at `data`, its vtable in the next word, whose method at
+   /// `method` returns an owned `Rc<dyn _>`. From 101652 the video closure
+   /// decrements the strong count itself and calls only `Rc::drop_slow`.
+   Shared {
+      data:   usize,
+      method: usize,
+      drop:   RcDrop,
+   },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RcDrop {
+   Full(usize),
+   Last(usize),
 }
 
 /// [`FavoriteMedia::poster`] with why it is `None`, for `sigscan check`.
 pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
    let video = video(ix, found)?;
-   if let VideoContext::Shared(_) = video.context {
-      return Err("poster context is shared".to_owned());
-   }
    poster_star(ix, Abi::of(ix.isa)?, found.render, &video)
 }
 
@@ -1029,11 +1164,6 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
    let builder_at = flow.calls[at].target.ok_or("video builder is unreadable")?;
    let builder = Body::at(ix, abi, builder_at).ok_or("video builder is unreadable")?;
    let builder_flow = builder.flow(ix);
-   let (context_clone, context_size) =
-      context_clone(&builder_flow).map_err(|err| format!("{err} ({builder_at:#x})"))?;
-   if context_size > POSTER_CONTEXT_CAP {
-      return Err(format!("accessory context is {context_size:#x} bytes"));
-   }
    // Its last call before returning wraps the closure in a component; the
    // calls after the return unwind.
    let ret = builder
@@ -1049,6 +1179,28 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       .and_then(|c| c.target)
       .ok_or("video builder makes no component")?;
    let (keyed, vtable) = keyed_component(ix, abi, wrapper)?;
+   let context = match video.context {
+      VideoContext::Field(context) => {
+         let (clone, size) =
+            context_clone(&builder_flow).map_err(|err| format!("{err} ({builder_at:#x})"))?;
+         if size > POSTER_CONTEXT_CAP {
+            return Err(format!("accessory context is {size:#x} bytes"));
+         }
+         PosterContext::Copied {
+            clone,
+            drop: context_drop(ix, vtable, context)?,
+            size,
+         }
+      },
+      VideoContext::Shared(context) => {
+         let (data, method) = context_method(&builder_flow)?;
+         PosterContext::Shared {
+            data,
+            method,
+            drop: rc_drop(ix, abi, context_drop(ix, vtable, context)?)?,
+         }
+      },
+   };
    let shared = ix
       .function(keyed)
       .and_then(|f| f.calls().first().copied())
@@ -1058,14 +1210,31 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       node_new: node_new(ix, render)?,
       component: node_component(ix, abi, keyed)?,
       push,
-      element_size: element_size(ix, push)?,
-      context_clone,
-      context_drop: match video.context {
-         VideoContext::Field(context) => context_drop(ix, vtable, context)?,
-         VideoContext::Shared(_) => return Err("poster context is shared".to_owned()),
-      },
-      context_size,
+      element_size: element_size(ix, abi, push)?,
+      context,
    })
+}
+
+/// The builder's one call through a vtable read from an argument, passing
+/// the data pointer before that vtable: `context.provider.method(data)`,
+/// which returns the accessory context as an `Rc<dyn _>`. Returns `(data,
+/// method)` offsets.
+fn context_method(flow: &Flow) -> Found<(usize, usize)> {
+   let found = flow
+      .calls
+      .iter()
+      .filter_map(|call| {
+         let Some(Val::Inner(arg, vtable, method)) = call.via else {
+            return None;
+         };
+         let data = vtable.checked_sub(8)?;
+         if call.int(0) != Some(Val::Field(arg, data)) {
+            return None;
+         }
+         Some((usize::try_from(data).ok()?, usize::try_from(method).ok()?))
+      })
+      .collect();
+   only(found, "accessory context provider calls")
 }
 
 /// `cmp kind, 4; sete al; or al, playing; je cover`: the renderer builds the
@@ -1087,7 +1256,7 @@ fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> 
          let ors_al = (w[2].op0_register() == Register::AL && w[2].op1_kind() == OpKind::Register)
             || (w[2].op1_kind() == OpKind::Register
                && w[2].op1_register() == Register::AL
-               && w[2].op0_kind() == OpKind::Register);
+               && matches!(w[2].op0_kind(), OpKind::Register | OpKind::Memory));
          w[0].mnemonic() == Mnemonic::Cmp
             && w[0].op1_kind() == OpKind::Immediate8
             && w[0].immediate8() == 4
@@ -1183,19 +1352,20 @@ fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize
          three.then_some((at, makes_id?))
       })
       .collect::<Vec<_>>();
-   // 2.0.100825 looks the node up before making the id, where the group's
-   // helpers make it first.
-   let first = sites
-      .iter()
-      .filter(|&&(_, made)| made == 0)
-      .map(|&(at, _)| at)
-      .collect();
-   let second = sites
-      .iter()
-      .filter(|&&(_, made)| made == 1)
-      .map(|&(at, _)| at)
-      .collect();
-   only(first, "play cover ids").or_else(|err| only(second, "play cover ids").map_err(|_| err))
+   // 2.0.100825 looks the node up before making the id, and 101557 on macOS
+   // makes one more call first, where the group's helpers make it first.
+   let made = |calls: usize| {
+      sites
+         .iter()
+         .filter(|&&(_, made)| made == calls)
+         .map(|&(at, _)| at)
+         .collect::<Vec<_>>()
+   };
+   only(made(0), "play cover ids").or_else(|err| {
+      (1..=2)
+         .find_map(|calls| only(made(calls), "play cover ids").ok())
+         .ok_or(err)
+   })
 }
 
 /// The cover's last `child(cover, node)`: of the calls on the cover's handle
@@ -1252,10 +1422,13 @@ fn node_new(ix: &Index<'_>, render: usize) -> Found<usize> {
          }
       })
       .collect::<Vec<_>>();
-   // Pointer helpers share the shape but take their pointer first.
+   // Pointer helpers share the shape but take their pointer first. A call or
+   // jump between ends the setup.
    let sets_first = |at: usize| {
       steps[at.saturating_sub(3)..at]
          .iter()
+         .rev()
+         .take_while(|s| !matches!(s.op, Op::Call(_) | Op::Jump(_) | Op::Ret))
          .any(|s| s.writes & 1 << this != 0)
    };
    let mut targets = calls
@@ -1387,7 +1560,7 @@ fn returning_calls(func: Func<'_>) -> Vec<usize> {
 /// several byte-for-byte equivalent copies of it where Windows folds them,
 /// so the copy nearest the keyed constructor, from the same codegen unit,
 /// stands for them all.
-fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
+fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<PosterComponent> {
    let calls = returning_calls(
       ix.function(keyed)
          .ok_or("keyed component constructor is not a function")?,
@@ -1404,13 +1577,10 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
             .any(|c| c.int(0) == Some(Val::Imm(8)))
       })
    };
-   let mut found = ix
-      .call_sites(element)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|f| f.start != keyed)
-      .filter(|f| {
-         let mut calls = returning_calls(*f);
+   let siblings = ix.funcs(ix.call_sites(element)).filter(|f| f.start != keyed);
+   if let Some(build) = siblings.iter()
+      .filter(|&&f| {
+         let mut calls = returning_calls(f);
          calls.sort_unstable();
          calls.dedup();
          calls.len() == 3
@@ -1422,17 +1592,104 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
                .is_some_and(|&boxer| boxes_node(boxer))
       })
       .map(|f| f.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   found
-      .into_iter()
       .min_by_key(|&start| start.abs_diff(keyed))
-      .ok_or_else(|| "node component constructors matched 0 times".to_owned())
+   {
+      return Ok(PosterComponent { build, box_tag: None });
+   }
+   // Windows 101652 passes the fallback straight through to the element
+   // helper. Its sibling taking a prepared id has a caller that boxes a node.
+   let forwards = |f, arg| {
+      Body::new(ix, abi, f).is_some_and(|body| {
+         body.flow(ix).calls.iter().any(|c| {
+            c.target == Some(element) && c.int(1) == Some(Val::Arg(arg))
+         })
+      })
+   };
+   if forwards(ix.func(keyed)?, 5)
+      && let Ok(id) = siblings.filter(|f| forwards(*f, 4)).one("id component constructor")
+      && let Ok(tag) = fallback_tag(ix, abi, [id], 4)
+   {
+      return Ok(PosterComponent {
+         build: keyed,
+         box_tag: Some(tag),
+      });
+   }
+   fallback_component(ix, abi, (keyed, key, element))
 }
 
-/// The closure's drop releases the component's accessory context with
-/// `drop(&mut self.context)`.
+/// The keyed constructor's sibling that makes the key from its second and
+/// third arguments like it, copies its sixth, the fallback, whole, and calls
+/// the same element helper.
+fn fallback_component(
+   ix: &Index<'_>,
+   abi: Abi,
+   (keyed, key, element): (usize, usize, usize),
+) -> Found<PosterComponent> {
+   const FALLBACK: usize = 5;
+   let sized = ix
+      .funcs(ix.call_sites(key))
+      .into_iter()
+      .filter(|f| f.start != keyed)
+      .filter_map(|f| {
+         let flow = Body::new(ix, abi, f)?.flow(ix);
+         let makes_key = flow.calls.first().is_some_and(|c| {
+            c.target == Some(key) && c.int(1) == Some(Val::Arg(1)) && c.int(2) == Some(Val::Arg(2))
+         });
+         let size = flow.calls.iter().find_map(|c| {
+            match (c.int(1), c.int(2)) {
+               (Some(Val::Arg(FALLBACK)), Some(Val::Imm(size))) => usize::try_from(size).ok(),
+               _ => None,
+            }
+         })?;
+         let builds = flow.calls.iter().any(|c| c.target == Some(element));
+         (makes_key && builds && size <= POSTER_ELEMENT_CAP).then_some(f.start)
+      })
+      .collect();
+   let build = only(sized, "fallback component constructors")?;
+   Ok(PosterComponent {
+      build,
+      box_tag: Some(fallback_tag(ix, abi, ix.func(build)?.callers(), FALLBACK)?),
+   })
+}
+
+/// The tag written at the start of the fallback. Windows passes it directly
+/// to the id constructor, macOS through a wrapper around the str constructor.
+fn fallback_tag<'a>(
+   ix: &Index<'_>,
+   abi: Abi,
+   callees: impl IntoIterator<Item = Func<'a>>,
+   argument: usize,
+) -> Found<u64> {
+   let mut tags = Vec::new();
+   for callee in callees {
+      for caller in callee.callers() {
+         let Some(body) = Body::new(ix, abi, caller) else {
+            continue;
+         };
+         let flow = body.flow(ix);
+         for call in flow.calls.iter().filter(|c| c.target == Some(callee.start)) {
+            let Some(Val::Frame(slot)) = call.int(argument) else {
+               continue;
+            };
+            // 101652 reuses the same frame slot for other values. Only the
+            // last write before this call describes its fallback.
+            if let Some(fill) = flow
+               .fills
+               .iter()
+               .rev()
+               .find(|f| f.index < call.index && f.slot == slot)
+               && fill.size == 8
+               && let Val::Imm(tag) = fill.value
+            {
+               tags.push(tag);
+            }
+         }
+      }
+   }
+   only(tags, "boxed node fallback tags")
+}
+
+/// The closure's drop passes the address of the component's accessory context.
 fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
    const RBP: Reg = 5;
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
@@ -1461,61 +1718,88 @@ fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
    only(found, "accessory context drops")
 }
 
+/// A full drop decrements the count through the first word of the Rc. The
+/// last-owner helper reads the vtable alongside it to destroy the value.
+fn rc_drop(ix: &Index<'_>, abi: Abi, target: usize) -> Found<RcDrop> {
+   let bytes = ix.image.read(target, 48).ok_or("unreadable Rc drop")?;
+   let mut code = iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE).into_iter();
+   let accesses = |i: &Instruction, base, offset| {
+      i.memory_base() == base
+         && i.memory_index() == Register::None
+         && i.memory_displacement64() == offset
+   };
+   let load = |i: &Instruction, offset| {
+      i.code() == iced_x86::Code::Mov_r64_rm64 && accesses(i, abi.reg(0), offset)
+   };
+   if let Some(ptr) = code.by_ref().take(8).find(|i| load(i, 0))
+      && let Some(next) = code.next()
+   {
+      if next.code() == iced_x86::Code::Dec_rm64 && accesses(&next, ptr.op0_register(), 0) {
+         return Ok(RcDrop::Full(target));
+      }
+      if load(&next, 8) {
+         return Ok(RcDrop::Last(target));
+      }
+   }
+   Err("unknown accessory Rc drop".to_owned())
+}
+
 /// The push boxes the component by copying it whole with `rep movsb` in its
-/// first callee.
-fn element_size(ix: &Index<'_>, push: usize) -> Found<usize> {
+/// first callee. 101557 on Windows copies it in the push itself with
+/// `memcpy(slot, component, size)`.
+fn element_size(ix: &Index<'_>, abi: Abi, push: usize) -> Found<usize> {
+   let fits = |size: usize| (0x20..=POSTER_ELEMENT_CAP).contains(&size);
    let steps = ix
       .function(push)
       .and_then(|f| ix.function(*f.calls().first()?))
       .ok_or("component push makes no calls")?
       .steps();
-   locate::copies(ix, &steps, &locate::regs_of(ix, &steps))
+   if let Some(size) = locate::copies(ix, &steps, &locate::regs_of(ix, &steps))
       .first()
       .map(|copy| copy.len)
-      .filter(|&size| (0x20..=POSTER_ELEMENT_CAP).contains(&size))
+      .filter(|&size| fits(size))
+   {
+      return Ok(size);
+   }
+   Body::at(ix, abi, push)
+      .and_then(|body| {
+         let call = body.flow(ix).calls.into_iter().next()?;
+         let Some(Val::Imm(size)) = call.int(2) else {
+            return None;
+         };
+         (call.int(1) == Some(Val::Arg(1))).then(|| usize::try_from(size).ok())?
+      })
+      .filter(|&size| fits(size))
       .ok_or_else(|| "component element size is unknown".to_owned())
 }
 
-/// The one callee of `attachment` called exactly twice by it and its callees,
-/// making the favorite's two Strings: both from `attachment` up to build
-/// 2383, the source through a media proxy helper that falls back to the
-/// constructor on 2498. Linux and macOS builds put unwind cleanup after the
-/// return, so only calls before it count.
-fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
-   let direct = returning_calls(attachment);
-   let calls = direct
-      .iter()
-      .filter_map(|&callee| ix.function(callee))
-      .flat_map(returning_calls)
-      .chain(direct.iter().copied())
-      .collect::<Vec<_>>();
-   let twice = direct
-      .iter()
-      .copied()
-      .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)
-      .collect();
-   only(twice, "twice-called String constructor")
-}
-
 /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the
-/// builder that also loads `size` as an argument.
+/// builder that also loads `size` as an argument. 101557 grows and frees the
+/// `Vec` through generic helpers, so its small callees pass `size` beside the
+/// alignment 8 to them instead.
 fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
    let args = abi
       .regs()
       .iter()
       .filter_map(|reg| u8::try_from(reg.number()).ok())
       .collect::<Vec<_>>();
-   let mut sizes = Vec::new();
-   for func in build
-      .calls()
+   let mut callees = build.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let small = callees
       .into_iter()
       .filter_map(|callee| ix.function(callee))
-   {
-      if func.size() > 160 {
-         continue;
-      }
+      .filter(|func| func.size() <= 160)
+      .collect::<Vec<_>>();
+   let passes = |steps: &[crate::index::Step], value: u64| {
+      steps.iter().any(|s| {
+         matches!(s.op, Op::Imm { reg, value: imm } if imm == value && args.contains(&reg))
+      })
+   };
+   let mut sizes = Vec::new();
+   for func in &small {
       let steps = func.steps();
-      for insn in decode(ix, func).into_iter().flatten() {
+      for insn in decode(ix, *func).into_iter().flatten() {
          if insn.mnemonic() != Mnemonic::Imul
             || !matches!(
                insn.op2_kind(),
@@ -1525,14 +1809,31 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
             continue;
          }
          let size = insn.immediate32();
-         if size > 128
-            && steps.iter().any(|s| {
-               matches!(s.op, Op::Imm { reg, value } if value == u64::from(size) && args.contains(&reg))
-            })
-         {
+         if size > 128 && passes(&steps, u64::from(size)) {
             sizes.push(size as usize);
          }
       }
+   }
+   if sizes.is_empty() {
+      for func in &small {
+         let Some(body) = Body::at(ix, abi, func.start) else {
+            continue;
+         };
+         for call in body.flow(ix).calls {
+            let ints = (0..8).filter_map(|at| call.int(at)).collect::<Vec<_>>();
+            if !ints.contains(&Val::Imm(8)) {
+               continue;
+            }
+            sizes.extend(ints.iter().filter_map(|int| {
+               match *int {
+                  Val::Imm(size) if (129..=0xffff).contains(&size) => usize::try_from(size).ok(),
+                  _ => None,
+               }
+            }));
+         }
+      }
+      sizes.sort_unstable();
+      sizes.dedup();
    }
    only(sizes, "media vector strides")
 }
@@ -1540,9 +1841,41 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 #[cfg(test)]
 mod tests {
    use super::{
+      Abi,
+      fallback_tag,
       gif_size,
       validate_ranges,
    };
+   use crate::index::{
+      Index,
+      Isa,
+      test_image::{
+         BASE,
+         macho,
+      },
+   };
+
+   #[test]
+   fn id_constructor_takes_the_tagged_fallback_in_its_fifth_argument() {
+      let find = |argument| {
+         let code = vec![
+            0xC3, // constructor
+            0x48, 0x83, 0xEC, 0x48, // sub rsp, 72
+            0x48, 0x8D, 0x44, 0x24, 0x30, // lea rax, [rsp+48]
+            0x48, 0x89, 0x44, 0x24, argument, // pass the fallback by address
+            0x48, 0xC7, 0x00, 2, 0, 0, 0, // previous slot use
+            0x48, 0xC7, 0x00, 7, 0, 0, 0, // fallback tag
+            0xE8, 0xDE, 0xFF, 0xFF, 0xFF, // call constructor
+            0x48, 0xC7, 0x44, 0x24, 0x30, 9, 0, 0, 0, // later slot use
+            0x48, 0x83, 0xC4, 0x48, 0xC3,
+         ];
+         let image = macho(code, &[1, 1]);
+         let ix = Index::new(&image, Isa::X86_64 { win64: true });
+         fallback_tag(&ix, Abi::of(ix.isa).unwrap(), [ix.func(BASE).unwrap()], 4)
+      };
+      assert_eq!(find(0x20), Ok(7));
+      assert!(find(0x28).is_err());
+   }
 
    #[test]
    fn media_fields_cannot_overlap_or_leave_the_allocation() {

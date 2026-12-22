@@ -113,6 +113,8 @@ pub fn progress(ix: &Index<'_>) -> Found<Option<Progress>> {
                matches!(step.op, Op::Cmp { value: NONE, .. })
                   || matches!(step.op, Op::Load { offset, size: 1, .. }
                      if usize::try_from(offset) == Ok(text))
+                  || matches!(step.op, Op::CmpMem { offset, size: 1, value: NONE, .. }
+                     if usize::try_from(offset) == Ok(text))
             })
          })
       })

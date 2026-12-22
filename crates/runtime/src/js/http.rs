@@ -1,6 +1,12 @@
 //! `phoenix.fetch` and `phoenix.discord`.
 
-use std::sync::Arc;
+use std::sync::{
+   Arc,
+   atomic::{
+      AtomicBool,
+      Ordering,
+   },
+};
 
 use rquickjs::{
    Ctx,
@@ -114,6 +120,11 @@ pub fn start_fetch<'js>(
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let hosts = init
+      .as_ref()
+      .map(|options| options.get::<_, Option<Vec<String>>>("redirectHosts"))
+      .transpose()?
+      .flatten();
    let Init {
       method,
       headers,
@@ -127,7 +138,7 @@ pub fn start_fetch<'js>(
       follow_redirects: false,
    };
    in_background(ctx, plugin, move || {
-      Settlement::Fetch(fetch::send_within(request, |url| permissions.fetch(url)))
+      Settlement::Fetch(fetch::send_plugin(request, &permissions, hosts.as_deref()))
    })
 }
 
@@ -167,6 +178,48 @@ fn allow(
       ctx,
       &format!("{method} {path}: add {needs} to the plugin's // @permissions line"),
    ))
+}
+
+/// Whether a `phoenix.discord.voice` call is still running.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// `phoenix.discord.voice(action)`, Discord's own mute, deafen and leave.
+fn voice<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   permissions: &Arc<Permissions>,
+) -> rquickjs::Result<Function<'js>> {
+   let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>, action: String| {
+      allow(&ctx, &granted, "POST", "voice")?;
+      let action = match action.as_str() {
+         "toggleMute" => crate::VoiceAction::ToggleMute,
+         "toggleDeafen" => crate::VoiceAction::ToggleDeafen,
+         "leave" => crate::VoiceAction::Leave,
+         _ => {
+            return Err(Exception::throw_type(
+               &ctx,
+               "voice takes toggleMute, toggleDeafen or leave",
+            ));
+         },
+      };
+      // One call at a time, so a burst never holds a thread per call.
+      if BUSY.swap(true, Ordering::Acquire) {
+         return Err(Exception::throw_message(
+            &ctx,
+            "voice: the last call is still running",
+         ));
+      }
+      in_background(&ctx, &owner, move || {
+         let done = crate::platform()
+            .ok_or(discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.voice(action));
+         BUSY.store(false, Ordering::Release);
+         Settlement::Unit(done)
+      })
+      .inspect_err(|_| BUSY.store(false, Ordering::Release))
+   })
 }
 
 /// `phoenix.discord`, Discord's API on the app's own client and session.
@@ -209,6 +262,7 @@ pub fn discord_object<'js>(
          })
       })?,
    )?;
+   object.set("voice", voice(ctx, plugin, permissions)?)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(

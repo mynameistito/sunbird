@@ -80,6 +80,27 @@ let
         armeabi_v7a = "armeabi-v7a";
       };
 
+  mobileColors = lib.mapAttrs' (
+    key: build:
+    lib.nameValuePair "mobile-colors-${key}" (
+      pkgs.runCommand "sunbird-mobile-colors-${key}"
+        {
+          apk = pkgs.fetchurl {
+            name = "discord-${key}.apk";
+            inherit (build) url sha256;
+          };
+          nativeBuildInputs = [ pkgs.unzip ];
+        }
+        ''
+          unzip -p "$apk" ${build.member} > host.so
+          ${lib.getExe' sigscan "sigscan"} host.so colors > colors
+          grep '^fits ' colors
+          grep -q '^fits yes' colors
+          mv colors "$out"
+        ''
+    )
+  ) (lib.importJSON ../scripts/mobile-colors.json);
+
 in
 {
   inherit
@@ -89,5 +110,6 @@ in
     desktopLocators
     desktopBuilds
     androidLocators
+    mobileColors
     ;
 }

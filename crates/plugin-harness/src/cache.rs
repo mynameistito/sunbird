@@ -145,8 +145,18 @@ pub struct Me {
 pub struct Properties {}
 
 #[derive(Serialize, Deserialize)]
+pub struct Role {
+   pub id:       String,
+   pub position: i64,
+   /// `0xRRGGBB`, 0 for none.
+   pub color:    u32,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Guild {
    pub properties:   Properties,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub roles:        Vec<Role>,
    pub member_count: u32,
    pub joined_at_ms: u64,
 }
@@ -161,15 +171,19 @@ pub struct Channel {
    pub flags:           u64,
    pub position:        u32,
    pub last_message_id: Option<String>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub recipient_ids:   Vec<String>,
 }
 
 /// A channel's row of `read_states`, keyed by the channel.
 #[derive(Serialize, Deserialize)]
 pub struct ReadState {
-   pub ack_message_id: Option<String>,
-   pub mention_count:  u32,
-   pub badge_count:    u32,
-   pub flags:          u64,
+   pub ack_message_id:  Option<String>,
+   /// Often newer than the channel row's own `last_message_id`.
+   pub last_message_id: Option<String>,
+   pub mention_count:   u32,
+   pub badge_count:     u32,
+   pub flags:           u64,
 }
 
 /// When a mute ends, `None` for good.
@@ -185,10 +199,11 @@ pub struct ChannelOverride {
    pub mute_config: Option<MuteConfig>,
 }
 
-/// A server's row of `user_guild_settings`.
+/// A row of `user_guild_settings`. Direct messages have a null server id.
 #[derive(Serialize, Deserialize)]
 pub struct GuildSettings {
-   pub guild_id:          String,
+   #[serde(deserialize_with = "Deserialize::deserialize")] // Required even when null.
+   pub guild_id:          Option<String>,
    pub muted:             bool,
    pub mute_config:       Option<MuteConfig>,
    pub channel_overrides: Vec<ChannelOverride>,

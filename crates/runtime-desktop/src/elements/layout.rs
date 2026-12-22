@@ -53,6 +53,7 @@ use crate::{
       Hook,
       InEffect,
       guard,
+      inspecting,
       lays_out,
       path::{
          self,
@@ -61,6 +62,7 @@ use crate::{
          Frame,
          Stack,
       },
+      seen,
       sheet,
       tint,
    },
@@ -88,6 +90,8 @@ thread_local! {
    static REM: Cell<f32> = const { Cell::new(16.0) };
 }
 
+/// The ID of the workspace's body, under its title bar.
+const BODY: &[u8] = b"app-body";
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
 
@@ -286,12 +290,98 @@ impl Drop for Leave {
 /// `call` is Discord's, of a `Div`'s layout.
 unsafe fn enter(call: &Call) -> Leave {
    let mut leave = Leave::default();
-   if adding() || sheet(lays_out).is_none() {
+   let inspecting = inspecting();
+   let styling = sheet(lays_out).is_some();
+   let lensing = super::lensing();
+   let room = crate::rail_row::placement();
+   let marking = crate::edits::clicking();
+   if adding() || !(inspecting || styling || marking || lensing || room.is_some()) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
    // SAFETY: the closure whose first word is the `Div` being laid out.
    let div = if env == 0 { ptr::null_mut() } else { unsafe { *(env as *const *mut u8) } };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if lensing
+      // SAFETY: as above.
+      && let Some((interactivity, name, _)) = unsafe { own_name(window, div) }
+   {
+      // SAFETY: as above, with what the `Div` boxes.
+      unsafe { super::lens::lay_out(window, div, interactivity, name) };
+   }
+   if marking {
+      // SAFETY: the window and Div belong to this layout call.
+      unsafe { mark_edited(window, div) };
+   }
+   // SAFETY: Discord's live window and the `Div` it is laying out.
+   let lit = inspecting && unsafe { inspect(window, div) };
+   if styling {
+      // SAFETY: as above.
+      unsafe { lay_out(&mut leave, window, div) };
+   }
+   if let Some((edge, px)) = room
+      && !div.is_null()
+   {
+      // SAFETY: the live Div after the rules wrote it, before child layout.
+      unsafe { lay_out_row(window, div, edge, px) };
+   }
+   if lit {
+      // SAFETY: the live `Div` being laid out, after the rules wrote it.
+      unsafe { paint_over(div) };
+   }
+   leave
+}
+
+/// # Safety
+/// `window` is laying out the live `div`, before visiting its children.
+unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
+   // SAFETY: the Div and its boxed Interactivity live through layout.
+   if let Some(id) = unsafe { crate::views::interactivity(div) } {
+      // SAFETY: the caller's Div has not laid out its children yet.
+      unsafe { crate::rail_row::lay_out_area(div, id) };
+   }
+   // SAFETY: the caller's live window and Div.
+   let Some((interactivity, BODY, _)) = (unsafe { own_name(window, div) }) else {
+      return;
+   };
+   // SAFETY: own_name returned this Div's live Interactivity.
+   let Some(style) = (unsafe { base_style(interactivity) }) else {
+      return;
+   };
+   let field = style.at.padding[edge];
+   let Some([unit, bits]) = style.read::<[u32; 2]>(field) else {
+      return;
+   };
+   let value = f32::from_bits(bits);
+   let own = match unit {
+      0 => value,
+      1 => at_zoom(value * 16.0),
+      2 => {
+         let Some((width, _)) = crate::floating_panels::window_size() else {
+            // Until Linux observes a width, keep the percentage and reserve
+            // the space on the margin when the theme left it unset.
+            let margin = style.at.margin[edge];
+            if let Some(unset) = gpui::unset_refinement().and_then(|s| s.get(margin..margin + 4))
+               && style
+                  .read::<[u8; 4]>(margin)
+                  .is_some_and(|tag| tag == unset)
+            {
+               style.length(margin, gpui::gpui_px(px));
+            }
+            return;
+         };
+         width * value
+      },
+      _ => 0.0,
+   };
+   style.length(field, gpui::gpui_px(own.max(0.0) + px));
+}
+
+/// Gives the `Div` a frame and writes its rules, as [`enter`] says.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
    leave.depth = FRAMES
       .try_with(|frames| {
          let mut frames = frames.try_borrow_mut().ok()?;
@@ -316,7 +406,7 @@ unsafe fn enter(call: &Call) -> Leave {
       .ok()
       .flatten();
    let Some(depth) = leave.depth else {
-      return leave;
+      return;
    };
    if depth == 0 {
       let _ = WINDOW.try_with(|cell| cell.set(window));
@@ -327,7 +417,117 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: Discord's live window and the `Div` being laid out.
       unsafe { style(found, window, div, depth) };
    }
-   leave
+}
+
+/// The `Interactivity` of `div` and the name of its own ID, if it has both.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn own_name<'a>(window: usize, div: *mut u8) -> Option<(*mut u8, &'a [u8], Stack<'a>)> {
+   let found = FOUND.get().filter(|_| !div.is_null())?;
+   // SAFETY: as `style` reads them, from the `Div` being laid out.
+   let interactivity = unsafe {
+      div.add(found.gpui.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned()
+   };
+   // SAFETY: the live Interactivity the Div boxes.
+   if interactivity.is_null() || unsafe { *interactivity.add(found.layout.element_id) } == NO_ID {
+      return None;
+   }
+   // SAFETY: the caller's live window, whose ID stack ends in the Div's.
+   let stack = unsafe { found.stack(window) }?;
+   Some((
+      interactivity,
+      stack.name(stack.len().checked_sub(1)?)?,
+      stack,
+   ))
+}
+
+/// The base style of the `Div` whose `Interactivity` is `interactivity`.
+///
+/// # Safety
+/// `interactivity` is a live `Div`'s.
+pub(super) unsafe fn base_style(interactivity: *mut u8) -> Option<Style> {
+   let found = FOUND.get()?;
+   // SAFETY: the `Div`'s base style, as `style` reads it.
+   unsafe {
+      let base = interactivity
+         .add(found.styles.style)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      Boxed::open(base, found).map(|boxed| boxed.style)
+   }
+}
+
+/// Points over Discord's "(edited)" mark and hands its presses to
+/// [`crate::edits::PRESS`]. The `Div` is built again each frame, so the
+/// listener is added once per build of it.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn mark_edited(window: usize, div: *mut u8) {
+   // SAFETY: forwarded from the caller.
+   let Some((interactivity, message)) = (unsafe { own_name(window, div) })
+      .and_then(|(interactivity, name, _)| Some((interactivity, crate::edits::marked(name)?)))
+   else {
+      return;
+   };
+   // SAFETY: the live `Div`'s.
+   if let Some(style) = unsafe { base_style(interactivity) } {
+      style.set(style.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
+   }
+   // SAFETY: the live Div owns this interactivity, and PRESS only uses the id.
+   unsafe { crate::modal::listen_mouse_down_at(interactivity, message as *mut u8, &crate::edits::PRESS) };
+}
+
+/// Counts the ID path of `div`, if it has an ID, for the debug shell, and
+/// whether it is the path painted over.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn inspect(window: usize, div: *mut u8) -> bool {
+   // SAFETY: the caller's live window and nullable Div.
+   let Some((_, _, stack)) = (unsafe { own_name(window, div) }) else {
+      return false;
+   };
+   let mut path = [&[][..]; DEEPEST];
+   let mut len = 0;
+   for name in stack.names(0) {
+      let Some(slot) = path.get_mut(len) else {
+         return false;
+      };
+      *slot = name;
+      len += 1;
+   }
+   seen(&path[..len])
+}
+
+/// What the debug shell paints over a container it shows.
+const PAINT_OVER: [Prop; 6] = {
+   let red = phoenix_themes::Color { r: 0xff, g: 0x40, b: 0x40, a: 0xff };
+   let width = Len::Dpx(2.0);
+   [
+      Prop::Background(phoenix_themes::Color { a: 0x40, ..red }),
+      Prop::BorderColor(red),
+      Prop::Edge(Edges::BorderWidth, 0, width),
+      Prop::Edge(Edges::BorderWidth, 1, width),
+      Prop::Edge(Edges::BorderWidth, 2, width),
+      Prop::Edge(Edges::BorderWidth, 3, width),
+   ]
+};
+
+/// Paints the debug shell's highlight into `div`'s base style.
+///
+/// # Safety
+/// `div` is the live `Div` being laid out.
+unsafe fn paint_over(div: *mut u8) {
+   // SAFETY: the caller's live Div and its own boxed style.
+   if let Some(style) =
+      unsafe { crate::views::interactivity(div).and_then(|id| base_style(id as *mut u8)) }
+   {
+      write(&style, style.solid(), PAINT_OVER.iter());
+   }
 }
 
 /// Child `index`'s place among the `count` of a container, `added` a
@@ -647,6 +847,11 @@ fn write_box(
             at.gap.iter().for_each(|&field| word(field, encoded));
          }
       },
+      Prop::AxisGap(axis, len) => {
+         if let Some(encoded) = definite_word(*len) {
+            word(at.gap[usize::from(*axis == Axis::Height)], encoded);
+         }
+      },
       Prop::Size(sizes, axis, len) => {
          let fields = match sizes {
             Sizes::Size => at.sizes[0],
@@ -696,17 +901,26 @@ fn write<'a>(style: &Style, under: Option<[f32; 4]>, props: impl IntoIterator<It
                Flex::AlignItems => at.align_items,
                Flex::AlignSelf => at.align_self,
                Flex::JustifyContent => at.justify_content,
+               Flex::Wrap => at.flex_wrap,
             };
             style.set(field, *keyword);
          },
+         Prop::FlexGrow(grow) => {
+            if let Some(field) = at.flex_grow {
+               style.float(field, *grow);
+            }
+         },
+         Prop::FlexShrink(shrink) => style.float(at.flex_shrink, *shrink),
          Prop::Overflow(overflow) => {
-            let value = match overflow {
-               Overflow::Visible => 0,
-               Overflow::Clip => 1,
-               Overflow::Hidden => 2,
+            style.set(at.overflow_x, overflow_byte(*overflow));
+            style.set(at.overflow_y, overflow_byte(*overflow));
+         },
+         Prop::AxisOverflow(axis, overflow) => {
+            let field = match axis {
+               Axis::Width => at.overflow_x,
+               Axis::Height => at.overflow_y,
             };
-            style.set(at.overflow_x, value);
-            style.set(at.overflow_y, value);
+            style.set(field, overflow_byte(*overflow));
          },
          // Only an added element's style, which is fresh, takes a font: a
          // family written over one Discord set would leak it.
@@ -731,6 +945,15 @@ fn write<'a>(style: &Style, under: Option<[f32; 4]>, props: impl IntoIterator<It
          },
          _ => {},
       }
+   }
+}
+
+/// GPUI's `Overflow`, as a byte.
+const fn overflow_byte(overflow: Overflow) -> u8 {
+   match overflow {
+      Overflow::Visible => 0,
+      Overflow::Clip => 1,
+      Overflow::Hidden => 2,
    }
 }
 
@@ -961,6 +1184,7 @@ mod tests {
          underline:       None,
          strikethrough:   None,
          flex_shrink:     ELSEWHERE,
+         flex_grow:       None,
          opacity:         ELSEWHERE,
          border_color:    ELSEWHERE,
          overflow_x:      ELSEWHERE,
@@ -1025,6 +1249,11 @@ mod tests {
          CALLS.set(calls);
          7
       }
+      // Recording turns the hooks on for every thread, which would read the
+      // fake registers as pointers.
+      let _guard = crate::mana_theme::tests::TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
       let original = hook!("original", note).detour as *mut std::ffi::c_void;
       let passed = Call {
          x: [1, 2, 3, 4, 5, 6, 7, 8],

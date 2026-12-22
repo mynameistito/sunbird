@@ -14,7 +14,9 @@ mod favorite_media;
 #[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "android")] mod gate;
 #[cfg(target_os = "ios")] mod foundation;
+#[cfg(target_os = "ios")] mod objc;
 mod host;
+mod icons;
 #[cfg(target_os = "android")] mod install;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
@@ -55,6 +57,7 @@ use phoenix_runtime::{
    Holding,
    Look,
    LookError,
+   MenuSide,
    MountSlot,
    Notice,
    PageControl,
@@ -68,6 +71,7 @@ use phoenix_runtime::{
    WasmAction,
    WasmDecorator,
    WasmTab,
+   capabilities::MobileTweak,
    discord::{
       Authorization,
       DiscordError,
@@ -270,22 +274,16 @@ impl Platform for Mobile {
       patches::here()
    }
 
-   /// Phoenix's settings rows stand in for a radio group and a checkbox, and
-   /// it has nothing like the others.
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
-      match control {
-         PageControl::Radio | PageControl::Checkbox => Ok(()),
-         PageControl::Segmented
-         | PageControl::Progress
-         | PageControl::Slider
-         | PageControl::Badge => {
-            Err(UiRefusal::NotOnThisPlatform)
-         },
-      }
+      control.on_mobile()
    }
 
    fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
       patches::commands::queue_insert_composer(text)
+   }
+
+   fn composer_text(&self) -> Option<String> {
+      patches::commands::composer_text()
    }
 
    fn command_added(
@@ -300,33 +298,15 @@ impl Platform for Mobile {
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
-      match tweak {
-         Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
-         Tweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::take())),
-         #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
-         Tweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
-         #[cfg(not(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64")))]
-         Tweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
-         Tweak::HideFriendRequestCount
-         | Tweak::HideMessageRequestCount
-         | Tweak::KeepDmCalls
-         | Tweak::NoAfkMove
-         | Tweak::SaveAvatars
-         | Tweak::CollapseChannels
-         | Tweak::ExpandProfileRoles
-         | Tweak::StayAfterForward
-         | Tweak::NoF1
-         | Tweak::SuperReactions
-         | Tweak::NativeTitlebar
-         | Tweak::QuickReactions(_)
-         | Tweak::SoundVolume(_)
-         | Tweak::SpotifyKeepPlayingInVoice
-         | Tweak::SpotifyKeepActivityWhenIdle
-         | Tweak::UnlockStreamQuality
-         | Tweak::WheelLineHeight
-         | Tweak::NoAnimationMessageFade
-         | Tweak::CtrlEnterSend
-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
+      match MobileTweak::try_from(tweak)? {
+         MobileTweak::StreamCodecs(options) => phoenix_runtime::codecs::take(options),
+         MobileTweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
+         MobileTweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::HOLDS.take())),
+         MobileTweak::NoDeleteConfirm => Ok(Holding::Tweak(patches::delete_confirm::HOLDS.take())),
+         #[cfg(target_arch = "aarch64")]
+         MobileTweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
+         #[cfg(not(target_arch = "aarch64"))]
+         MobileTweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
@@ -338,8 +318,11 @@ impl Platform for Mobile {
       match holding {
          #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
          Holding::Tweak(id) if favorite_media::release(id) => {},
-         Holding::Tweak(id) if patches::mentions::release(id) => {},
+         Holding::Tweak(id)
+            if patches::mentions::HOLDS.release(id)
+               || patches::delete_confirm::HOLDS.release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
+         Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
       }
    }
@@ -350,6 +333,11 @@ impl Platform for Mobile {
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       patches::double_tap::set(on);
+      Ok(())
+   }
+
+   fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      patches::double_tap::set_clicks(on);
       Ok(())
    }
 
@@ -382,7 +370,7 @@ impl Platform for Mobile {
                .then_some(())
                .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
          },
-         Look::Fonts { .. } => Err(LookError::NotOnThisPlatform),
+         Look::Fonts { .. } | Look::Timestamps(_) => Err(LookError::NotOnThisPlatform),
       }
    }
 
@@ -590,6 +578,11 @@ impl Platform for Mobile {
 
    fn action_removed(&self, action: &WasmAction) {
       patches::wasm::action_removed(action);
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      side.on_mobile(row)?;
+      patches::wasm::action_to_top(id)
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {

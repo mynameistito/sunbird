@@ -67,8 +67,9 @@ const fn raw(name: &'static str, opacity: f32) -> RawRef {
    RawRef { name, opacity }
 }
 
-/// Every slot of current Phoenix builds, in table order.
-pub static SLOTS: &[Slot] = &include!("slots.in");
+/// Every slot of each Phoenix table layout Sunbird knows, in table order,
+/// one list per slot count.
+pub static LISTS: &[&[Slot]] = &include!("slots.in");
 
 /// The web client's remap of legacy raw colors onto the refreshed palette.
 ///
@@ -84,8 +85,11 @@ const FINGERPRINT_TENTHS: usize = 9;
 /// Why a build does not fit the shipped list.
 #[derive(Debug, flub::Error)]
 pub enum Mismatch {
-   #[error("the binary has {found} color slots, the shipped list {expected}")]
-   SlotCount { found: usize, expected: usize },
+   #[error("the binary has {found} color slots, the shipped lists {expected:?}")]
+   SlotCount {
+      found:    usize,
+      expected: Vec<usize>,
+   },
    #[error("the {base:?} color table has {found} slots, not {expected}")]
    TableLength {
       base:     Base,
@@ -113,6 +117,7 @@ pub enum Mismatch {
 /// tables.
 #[derive(Clone, Debug)]
 pub struct SlotMap {
+   slots:              &'static [Slot],
    pub(super) stock:   [Vec<Rgba>; 4],
    recolored:          Vec<usize>,
    /// Each slot a theme may write, with the names that write it in priority
@@ -122,8 +127,8 @@ pub struct SlotMap {
    pub(super) reaches: BTreeSet<&'static str>,
 }
 
-fn plan() -> Vec<(usize, Vec<&'static str>)> {
-   SLOTS
+fn plan(slots: &'static [Slot]) -> Vec<(usize, Vec<&'static str>)> {
+   slots
       .iter()
       .enumerate()
       .filter(|(_, slot)| slot.confidence.paints())
@@ -160,26 +165,29 @@ fn keeps_stock(slot: &Slot, stock: &[&[Rgba]; 4], at: usize) -> bool {
    })
 }
 
-fn check_anchors<S: AsRef<str>>(binary_names: &[(S, usize)]) -> Result<(), Mismatch> {
+fn check_anchors<S: AsRef<str>>(
+   slots: &[Slot],
+   binary_names: &[(S, usize)],
+) -> Result<(), Mismatch> {
    let mut misplaced = 0;
    let mut example = String::new();
    for (name, offset) in binary_names {
       let name = name.as_ref();
       let at = (offset % size_of::<Rgba>() == 0).then_some(offset / size_of::<Rgba>());
       if at
-         .and_then(|at| SLOTS.get(at))
+         .and_then(|at| slots.get(at))
          .is_some_and(|slot| slot.name == name)
       {
          continue;
       }
       misplaced += 1;
       if example.is_empty() {
-         let listed = SLOTS.iter().position(|slot| slot.name == name);
+         let listed = slots.iter().position(|slot| slot.name == name);
          example = format!("{name} at offset {offset:#x}, listed at {listed:?}");
       }
    }
    let mut missing = 0;
-   for slot in SLOTS
+   for slot in slots
       .iter()
       .filter(|slot| slot.confidence == Confidence::Anchor)
    {
@@ -205,21 +213,21 @@ fn check_anchors<S: AsRef<str>>(binary_names: &[(S, usize)]) -> Result<(), Misma
 }
 
 impl SlotMap {
-   /// Checks a build against the shipped list: `slot_count` is its table size
-   /// over 16, `binary_names` the `(name, byte offset)` pairs it names itself,
-   /// and `stock` its four tables in [`Base`] order. Theming must stay off on
-   /// a build this refuses.
+   /// Checks a build against the shipped list of its slot count:
+   /// `slot_count` is its table size over 16, `binary_names` the `(name, byte
+   /// offset)` pairs it names itself, and `stock` its four tables in [`Base`]
+   /// order. Theming must stay off on a build this refuses.
    pub fn validate<S: AsRef<str>>(
       slot_count: usize,
       binary_names: &[(S, usize)],
       stock: [&[Rgba]; 4],
    ) -> Result<Self, Mismatch> {
-      if slot_count != SLOTS.len() {
+      let Some(slots) = LISTS.iter().copied().find(|list| list.len() == slot_count) else {
          return Err(Mismatch::SlotCount {
             found:    slot_count,
-            expected: SLOTS.len(),
+            expected: LISTS.iter().map(|list| list.len()).collect(),
          });
-      }
+      };
       for base in Base::ALL {
          let found = stock[base.index()].len();
          if found != slot_count {
@@ -230,11 +238,11 @@ impl SlotMap {
             });
          }
       }
-      check_anchors(binary_names)?;
+      check_anchors(slots, binary_names)?;
 
       let mut checked = 0;
       let mut recolored = Vec::new();
-      for (at, slot) in SLOTS.iter().enumerate() {
+      for (at, slot) in slots.iter().enumerate() {
          if !slot.confidence.paints() {
             continue;
          }
@@ -252,12 +260,13 @@ impl SlotMap {
             required,
          });
       }
-      let plan = plan();
+      let plan = plan(slots);
       let reaches = plan
          .iter()
          .flat_map(|(_, names)| names.iter().copied())
          .collect();
       Ok(Self {
+         slots,
          stock: stock.map(<[Rgba]>::to_vec),
          recolored,
          plan,
@@ -289,7 +298,7 @@ impl SlotMap {
       self
          .plan
          .iter()
-         .find(|(at, _)| SLOTS[*at].name == name)
+         .find(|(at, _)| self.slots[*at].name == name)
          .map(|(at, _)| *at)
    }
 

@@ -7,7 +7,6 @@
 let
   inherit (pkgs) lib;
   android = import ./android.nix { inherit pkgs; };
-  sunhook = import ./sunhook.nix { inherit lib; };
   inherit ((lib.importTOML ../Cargo.toml).workspace.package) version;
 
   src = lib.fileset.toSource {
@@ -44,19 +43,7 @@ let
   craneNightly = (crane.mkLib pkgs).overrideToolchain nightlyToolchain;
   craneStable = (crane.mkLib pkgs).overrideToolchain stableToolchain;
 
-  vendor =
-    craneLib:
-    craneLib.vendorCargoDeps {
-      inherit src;
-      overrideVendorGitCheckout =
-        _: drv:
-        drv.overrideAttrs {
-          postPatch = ''
-            substituteInPlace rust/sunhook-sys/build.rs \
-              --replace-fail '"../../shadowhook/src/main/cpp"' '"${sunhook}/shadowhook/src/main/cpp"'
-          '';
-        };
-    };
+  vendor = craneLib: craneLib.vendorCargoDeps { inherit src; };
 
   # bindgen asks `clang` for its include paths, and Nix's wrapped clang answers with the host's
   # glibc, so cross builds point it at an unwrapped clang.

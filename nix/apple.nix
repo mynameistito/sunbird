@@ -48,22 +48,7 @@ let
     ];
   };
 
-  cargoVendorDir = craneLib.vendorCargoDeps {
-    inherit src;
-    # sunhook-sys's build script reads the C sources two directories above its manifest, which
-    # vendoring leaves behind, so they move into the crate.
-    overrideVendorGitCheckout =
-      _: drv:
-      drv.overrideAttrs (old: {
-        postInstall = (old.postInstall or "") + ''
-          if [ -d "$out/sunhook-sys-0.1.0" ]; then
-            cp -r shadowhook "$out/sunhook-sys-0.1.0/shadowhook"
-            substituteInPlace "$out/sunhook-sys-0.1.0/build.rs" \
-              --replace-fail '"../../shadowhook/' '"shadowhook/'
-          fi
-        '';
-      });
-  };
+  cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
 
   common = {
     inherit src cargoVendorDir;
@@ -71,6 +56,9 @@ let
     version = (lib.importTOML ../Cargo.toml).workspace.package.version;
     strictDeps = true;
     requiredSystemFeatures = [ "xcode" ];
+    # Panic locations carry each crate's source path, so the dylibs kept the vendor dir as a
+    # runtime reference that the cache refuses to sign.
+    RUSTFLAGS = "--remap-path-prefix=${cargoVendorDir}=/vendor";
     # /usr/bin's cc, ld and xcrun are shims that follow DEVELOPER_DIR into the store's Xcode and
     # pick each target's SDK, which Xcode's own clang leaves to the caller.
     __noChroot = true;
@@ -99,6 +87,8 @@ let
       tests ? false,
       # The library under target/ to keep, for device tests and the site.
       loader ? null,
+      # The program under target/ to keep.
+      bin ? null,
       # Exported for the final crates only, so a new version reuses the cached dependencies.
       stamp ? { },
       # Ad-hoc signs the loader. The linker's signature loads, but AMFI logs a complaint about it.
@@ -131,13 +121,10 @@ let
         inherit buildPhaseCargoCommand;
         doInstallCargoArtifacts = false;
         installPhaseCommand =
-          if loader == null then
-            "mkdir -p $out"
-          else
-            ''
-              install -Dm644 target/${loader} $out/lib/${baseNameOf loader}
-            ''
-            + lib.optionalString sign "codesign --force --sign - $out/lib/${baseNameOf loader}";
+          "mkdir -p $out\n"
+          + lib.optionalString (bin != null) "install -Dm755 target/${bin} $out/bin/${baseNameOf bin}\n"
+          + lib.optionalString (loader != null) "install -Dm644 target/${loader} $out/lib/${baseNameOf loader}\n"
+          + lib.optionalString sign "codesign --force --sign - $out/lib/${baseNameOf loader}";
       }
     );
 

@@ -171,6 +171,64 @@ impl<'img> Index<'img> {
       Some(steps)
    }
 
+   /// The body of the x86-64 Mach-O leaf at `target`, without its frame
+   /// pointer prologue and epilogue, through its `ret`. The leaf touches only
+   /// registers and memory through them: no stack, calls or branches. macOS
+   /// x86-64 builds since 2.0.101557 keep small constructors and setters like
+   /// these as functions of their own.
+   #[cfg(desktop_locators)]
+   pub(crate) fn x86_leaf(&self, target: usize) -> Option<Vec<Step>> {
+      use iced_x86::{
+         Decoder,
+         DecoderOptions,
+         Mnemonic,
+         OpKind,
+         Register,
+      };
+      const LONGEST: usize = 32;
+      if !matches!(self.isa, Isa::X86_64 { .. }) || self.image.function_starts.is_none() {
+         return None;
+      }
+      let callee = self.function(target)?;
+      let steps = op::decode(self.image, self.isa, target, callee.end);
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      let [push, frame, body @ .., pop, ret] = &steps[..=end] else {
+         return None;
+      };
+      let frame_reg = |reg: Register| matches!(reg.full_register(), Register::RBP | Register::RSP);
+      let touches_frame = |step: &Step| {
+         let Some(code) = self.image.read(step.at, usize::from(step.len)) else {
+            return true;
+         };
+         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+         (0..insn.op_count()).any(|operand| {
+            match insn.op_kind(operand) {
+               OpKind::Register => frame_reg(insn.op_register(operand)),
+               OpKind::Memory => {
+                  frame_reg(insn.memory_base()) || frame_reg(insn.memory_index())
+               },
+               _ => false,
+            }
+         })
+      };
+      let plain = body.len() <= LONGEST
+         && matches!(push.native, Native::X86(Mnemonic::Push))
+         && frame.op == (Op::Move { dst: 5, src: 4 })
+         && matches!(pop.native, Native::X86(Mnemonic::Pop))
+         && body.iter().all(|step| {
+            !matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret)
+               && !matches!(step.native, Native::X86(Mnemonic::Call | Mnemonic::Jmp))
+               && !touches_frame(step)
+         });
+      plain.then(|| body.iter().chain([ret]).copied().collect())
+   }
+
+   #[cfg(not(desktop_locators))]
+   #[allow(clippy::unused_self, reason = "x86-64 leaves exist only in desktop builds")]
+   pub(crate) const fn x86_leaf(&self, _target: usize) -> Option<Vec<Step>> {
+      None
+   }
+
    fn outlined_elf(&self, target: usize, veneer: bool) -> Option<Vec<Step>> {
       const MOST: usize = 12;
       // A jump inside the function `target` sits in is a branch of its own
@@ -1028,6 +1086,17 @@ impl<'ix> Func<'ix> {
    /// macOS setters open with a 7-instruction stub saving their arguments.
    #[must_use]
    pub fn flat_steps(&self) -> Vec<Step> {
+      self.flatten(false)
+   }
+
+   /// [`Func::flat_steps`] with each call to an [`Index::x86_leaf`] replaced
+   /// by the leaf's body, for locators reading stores the leaf makes.
+   #[must_use]
+   pub fn leaf_steps(&self) -> Vec<Step> {
+      self.flatten(true)
+   }
+
+   fn flatten(&self, leaves: bool) -> Vec<Step> {
       const MOST: usize = 12;
       let mut flat = Vec::new();
       for step in self.steps() {
@@ -1039,7 +1108,11 @@ impl<'ix> Func<'ix> {
                continue;
             },
          };
-         let Some(mut stub) = self.ix.outlined(target, MOST) else {
+         let Some(mut stub) = self
+            .ix
+            .outlined(target, MOST)
+            .or_else(|| (leaves && called).then(|| self.ix.x86_leaf(target)).flatten())
+         else {
             flat.push(step);
             continue;
          };
@@ -1254,17 +1327,19 @@ pub(crate) mod test_image {
       }
    }
 
+   /// Synthetic Mach-O function boundaries, encoded as byte deltas from BASE - 1.
+   pub fn macho(mut code: Vec<u8>, starts: &[u8]) -> Image<'static> {
+      let end = BASE + code.len();
+      code.extend_from_slice(starts);
+      let mut image = image(Format::MachO, code);
+      image.function_starts = Some(FunctionStarts::new(end, starts.len(), BASE - 1));
+      image
+   }
+
    /// `read` over one arm64 function of `words` with the index it is in.
    pub fn arm64<T>(words: &[u32], read: impl Fn(&Index<'_>) -> T) -> T {
-      let mut code = words
-         .iter()
-         .flat_map(|word| word.to_le_bytes())
-         .collect::<Vec<_>>();
-      // The list of function starts: one, a byte past `BASE - 1`.
-      code.push(1);
-      let mut image = image(Format::MachO, code);
-      image.function_starts = Some(FunctionStarts::new(BASE + 4 * words.len(), 1, BASE - 1));
-      read(&Index::new(&image, Isa::Aarch64))
+      let code = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+      read(&Index::new(&macho(code, &[1]), Isa::Aarch64))
    }
 }
 

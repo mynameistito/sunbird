@@ -5,10 +5,16 @@
 
 use std::{
    ffi::c_void,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    str::FromStr,
    sync::Arc,
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -45,6 +51,46 @@ use crate::{
    },
 };
 
+/// A Discord build and the `web/discord.json` `distros` key of the client
+/// running it, `linux-aarch64`.
+#[derive(Clone, Debug)]
+pub struct DiscordBuild {
+   pub build:  String,
+   pub distro: &'static str,
+}
+
+/// What a Go Live share captures and whether it shares sound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+   /// A `screen-handle:`, `window:` or `camera:` id.
+   pub source: String,
+   pub sound:  bool,
+}
+
+/// A source Go Live can share, by the id Discord shares it under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareSource {
+   pub id:   String,
+   pub name: String,
+}
+
+/// What Go Live can share: the displays and cameras in Discord's order, and
+/// the window in front unless it is Discord's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareSources {
+   pub screens:      Vec<ShareSource>,
+   pub cameras:      Vec<ShareSource>,
+   pub front_window: Option<ShareSource>,
+}
+
+/// What `phoenix.discord.voice` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceAction {
+   ToggleMute,
+   ToggleDeafen,
+   Leave,
+}
+
 /// Where a wasm plugin's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -59,7 +105,7 @@ pub enum MountSlot {
    GifPicker,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IconSpec {
    /// A Mana icon by its name in the running build.
    Mana(String),
@@ -76,6 +122,8 @@ pub struct ButtonSpec {
    pub style:    ButtonStyle,
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
+   /// Its icon's 0xAARRGGBB while `active`, in place of the accent tint.
+   pub color:    Option<u32>,
    pub disabled: bool,
    /// Rows the button opens as a dropdown instead of sending `press`, from the node's `toggle`
    /// children. Only the GIF picker draws them.
@@ -119,6 +167,9 @@ pub struct PanelSpec {
    pub buttons:  Vec<PanelButtonSpec>,
 }
 
+/// The wait for the shortcut [`Platform::record_shortcut`] started recording.
+pub type ShortcutWait = Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>;
+
 /// Why the platform could not do what a wasm plugin asked.
 #[derive(Clone, Copy, Debug)]
 pub enum UiRefusal {
@@ -137,9 +188,15 @@ pub enum Tweak {
    SaveAvatars,
    FavoriteMedia,
    CollapseChannels,
+   /// Open server folders show in a column beside the server rail.
+   FolderColumn,
+   /// The server rail runs across the window.
+   HorizontalServers(RowLook),
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
    StayAfterForward,
+   /// Discord's own Delete on a message deletes it without asking.
+   NoDeleteConfirm,
    /// Stops F1 from opening Discord's help page.
    NoF1,
    /// Pressing a mention of a user Discord has not loaded fetches their profile.
@@ -151,10 +208,16 @@ pub enum Tweak {
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
+   /// Discord offers Listen Along on a free Spotify account.
+   SpotifyFreeListenAlong,
    UnlockStreamQuality,
    /// Wheel scrolling in the message and DM lists goes GPUI's line height per
    /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
    WheelLineHeight,
+   /// A middle press scrolls the box under it toward the pointer until the
+   /// next press, or until the button is let go after a drag. x86-64 and
+   /// macOS.
+   MiddleClickAutoscroll,
    /// New and deleted messages appear and disappear without fading.
    NoAnimationMessageFade,
    /// In a message box Enter starts a new line and Ctrl+Enter sends.
@@ -162,16 +225,84 @@ pub enum Tweak {
    /// A GIF chosen in the picker goes into the message box instead of being
    /// sent.
    GifPaste,
+   /// A collapsed server folder shows the glyph of an open one, not its
+   /// servers' icons.
+   PlainFolderIcons,
+   /// Server folders open and close as the selection moves.
+   Folders(FolderAct),
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
    SoundVolume(u8),
+   StreamCodecs(crate::codecs::Preferences),
+   /// Away this many minutes without input, Discord goes idle; 0 never.
+   IdleTimeout(u16),
 }
 
+/// What a [`Tweak::Folders`] does to server folders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderAct {
+   /// Selecting a server outside every folder, or no server, closes them all.
+   CloseOutside,
+   /// Pressing Home closes every folder.
+   CloseOnHome,
+   /// Opening a folder closes the others.
+   CloseOthers,
+   /// Selecting a server in an open folder closes that folder.
+   CloseSelected,
+   /// Selecting a server in a closed folder opens that folder.
+   ForceOpen,
+}
+
+/// How the server rail of [`Tweak::HorizontalServers`] runs across the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct RowLook {
+   /// Along the window's bottom edge instead of its top one.
+   pub bottom:  bool,
+   pub align:   RowAlign,
+   /// Home comes first from the right.
+   pub reverse: bool,
+}
+
+/// Where the servers of a row sit that they do not fill.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RowAlign {
+   /// Where the row begins: its left end, or its right one when reversed.
+   #[default]
+   Start,
+   Center,
+   End,
+}
+
+/// What follows `horizontal-servers`, like `:bottom:center:reverse`.
+impl FromStr for RowLook {
+   type Err = ();
+
+   fn from_str(options: &str) -> Result<Self, ()> {
+      let mut look = Self::default();
+      if options.is_empty() {
+         return Ok(look);
+      }
+      for option in options.strip_prefix(':').ok_or(())?.split(':') {
+         match option {
+            "bottom" => look.bottom = true,
+            "center" => look.align = RowAlign::Center,
+            "end" => look.align = RowAlign::End,
+            "reverse" => look.reverse = true,
+            _ => return Err(()),
+         }
+      }
+      Ok(look)
+   }
+}
+
+/// The name of [`Tweak::HorizontalServers`] before its [`RowLook`].
+const HORIZONTAL_SERVERS: &str = "horizontal-servers";
 /// The name of [`Tweak::QuickReactions`] before its count, like
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+const IDLE_TIMEOUT: &str = "idle-timeout-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -186,8 +317,10 @@ impl FromStr for Tweak {
          "save-avatars" => Self::SaveAvatars,
          "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
+         "folder-column" => Self::FolderColumn,
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
+         "no-delete-confirm" => Self::NoDeleteConfirm,
          "no-f1" => Self::NoF1,
          "open-unloaded-users" => Self::OpenUnloadedUsers,
          "super-reactions" => Self::SuperReactions,
@@ -195,20 +328,45 @@ impl FromStr for Tweak {
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
+         "spotify-free-listen-along" => Self::SpotifyFreeListenAlong,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
          "wheel-line-height" => Self::WheelLineHeight,
+         "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
+         "plain-folder-icons" => Self::PlainFolderIcons,
+         "folder-close-outside" => Self::Folders(FolderAct::CloseOutside),
+         "folder-close-home" => Self::Folders(FolderAct::CloseOnHome),
+         "folder-close-others" => Self::Folders(FolderAct::CloseOthers),
+         "folder-close-selected" => Self::Folders(FolderAct::CloseSelected),
+         "folder-force-open" => Self::Folders(FolderAct::ForceOpen),
          _ => {
+            if let Some(look) = name.strip_prefix(HORIZONTAL_SERVERS) {
+               return look.parse().map(Self::HorizontalServers);
+            }
+            if let Some(options) = name.strip_prefix("stream-codecs:") {
+               return options.parse().map(Self::StreamCodecs);
+            }
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
+               return minutes.parse().map(Self::IdleTimeout).map_err(drop);
             }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
          },
       })
    }
+}
+
+/// What plays in place of one of Discord's bundled sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundSource {
+   Silence,
+   /// The file imported for the sound.
+   Imported,
 }
 
 /// Where a wasm plugin's decorator draws, and what an item's id names.
@@ -218,10 +376,17 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// A small mark on a message, by message id: after the author's name
+   /// where the message shows one, else beside its text while the pointer is
+   /// over the message, or under its content where a row cannot tell the
+   /// pointer is over it. Phones draw it after the timestamp, or beside the
+   /// text of a message that shows none.
+   MessageMark,
    /// A message's body text, which a decorator's tint mixes into, by message
    /// id.
    MessageText,
-   /// After a name in the member and DM lists, by user id.
+   /// After a name in the member and DM lists, and after the display name on
+   /// phone profiles, by user id.
    MemberName,
    /// After the author's name in message headers, by user id.
    AuthorName,
@@ -236,6 +401,19 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// Above a message's content, by message id: each piece's text an earlier
+   /// version, drawn dimmed in the body's type with Discord's "(edited)".
+   MessageEdits,
+   /// A message's row, which a decorator's tint washes, its alpha the share,
+   /// by message id.
+   MessageRow,
+   /// The toolbar over a message, whose own buttons a drawing hides, by
+   /// message id.
+   MessageToolbar,
+   /// A message's pictures, which a drawing turns gray, by message id.
+   MessageMedia,
+   /// The character count under the message box, by `limit << 32 | length`.
+   ComposerCount,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -294,13 +472,129 @@ pub struct WasmDecorator {
    pub title:      String,
 }
 
-/// A GPUI key name held with Ctrl or Alt.
+/// How a DM section orders its channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmSectionOrder {
+   Recent,
+   Custom,
+}
+
+/// A collapsible named section in the desktop Home DM list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmSectionSpec {
+   pub id:        String,
+   pub name:      String,
+   pub color:     Option<u32>,
+   pub channels:  Vec<u64>,
+   pub collapsed: bool,
+   pub order:     DmSectionOrder,
+}
+
+/// Custom sections and native-header configuration for the desktop Home DM list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmListLayoutSpec {
+   pub sections:               Vec<DmSectionSpec>,
+   pub dm_section_collapsible: bool,
+   pub dm_section_collapsed:   bool,
+}
+
+impl DmListLayoutSpec {
+   #[must_use]
+   pub fn has_duplicate_section_ids(&self) -> bool {
+      let mut seen = std::collections::HashSet::with_capacity(self.sections.len());
+      self.sections.iter().any(|section| !seen.insert(&section.id))
+   }
+}
+
+/// Reorder a custom DM section before or after another section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmSectionMove {
+   pub section: String,
+   pub target:  String,
+   pub after:   bool,
+}
+
+/// Move or pin a DM channel into a custom section, or unpin it when `section` is `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmChannelMove {
+   pub channel: u64,
+   pub section: Option<String>,
+   pub target:  Option<u64>,
+   pub after:   bool,
+}
+
+/// Interaction on a DM section header or the native Direct Messages header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DmSectionEvent {
+   Toggle(String),
+   ContextMenu(String),
+   ToggleDmSection,
+   MoveSection(DmSectionMove),
+   MoveChannel(DmChannelMove),
+}
+
+/// A GPUI key name held with Ctrl or Alt, or for a global shortcut a key name
+/// from the platform's global key hook, held with any modifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
    pub key:   Arc<str>,
    pub ctrl:  bool,
    pub shift: bool,
    pub alt:   bool,
+}
+
+impl ShortcutSpec {
+   /// How the keys read on a settings page and as a shortcut setting saves
+   /// them, like `Ctrl+Shift+T`.
+   #[must_use]
+   pub fn label(&self) -> String {
+      let mac = cfg!(target_os = "macos");
+      let mut parts = Vec::new();
+      if self.ctrl {
+         parts.push(if mac { "Cmd" } else { "Ctrl" }.to_owned());
+      }
+      if self.alt {
+         parts.push(if mac { "Option" } else { "Alt" }.to_owned());
+      }
+      if self.shift {
+         parts.push("Shift".to_owned());
+      }
+      let mut chars = self.key.chars();
+      parts.push(
+         chars
+            .next()
+            .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect()),
+      );
+      parts.join("+")
+   }
+
+   /// Reads a [`Self::label`] back in any case, `None` without one key or
+   /// without Ctrl or Alt.
+   #[must_use]
+   pub fn parse(text: &str) -> Option<Self> {
+      let (mut ctrl, mut shift, mut alt, mut key) = (false, false, false, None);
+      for part in text.split('+') {
+         match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "cmd" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "" => return None,
+            other => {
+               if key.replace(other.to_owned()).is_some() {
+                  return None;
+               }
+            },
+         }
+      }
+      (ctrl || alt).then(|| {
+         Some(Self {
+            key: key?.into(),
+            ctrl,
+            shift,
+            alt,
+         })
+      })?
+   }
 }
 
 /// A wasm plugin's profile tab, as platforms see it.
@@ -312,6 +606,53 @@ pub struct WasmTab {
    pub priority: i32,
 }
 
+/// How a floating panel opens, beside the [`PageSpec`] it draws.
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "the flags of the WIT record it carries"
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct FloatingPanelLook {
+   /// How wide the card is drawn, and what the plugin bounds that to. None
+   /// either way is unbounded.
+   pub width:         PanelWidth,
+   pub min_width:     Option<f32>,
+   pub max_width:     Option<f32>,
+   /// Window-relative pixels of its top-left corner, or the host's own
+   /// corner without them.
+   pub at:            Option<(f32, f32)>,
+   pub minimized:     bool,
+   /// Whether a press anywhere on it drags it, not only its header.
+   pub drag_anywhere: bool,
+   /// Which header controls it draws.
+   pub minimizable:   bool,
+   pub closable:      bool,
+   /// How tall its body may grow before it scrolls.
+   pub max_height:    PanelHeight,
+}
+
+/// How tall a floating panel's body may grow before it scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelHeight {
+   /// The host's own cap, just over half the window.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// No cap: as tall as its nodes, which then never scroll.
+   Fit,
+}
+
+/// How wide a floating panel's card is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelWidth {
+   /// The host's own width.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// As wide as its widest row, bounded only by `min_width` and `max_width`.
+   Fit,
+}
+
 /// A wasm plugin's page: its title and the node tree it built.
 #[derive(Clone, Debug)]
 pub struct PageSpec {
@@ -319,6 +660,9 @@ pub struct PageSpec {
    pub root:   PageNode,
    /// Set when the plugin opened it as a dialog.
    pub dialog: Option<DialogSpec>,
+   /// A second tree, drawn in a floating panel's header beside the collapse
+   /// and close controls. Other surfaces ignore it.
+   pub header: Option<PageNode>,
 }
 
 /// What makes a page a dialog.
@@ -392,6 +736,43 @@ pub enum TextStyle {
    Heading,
    Label,
    Code { highlight: bool },
+}
+
+/// Whether a track's span and its count of steps stay inside a float, taken
+/// in f64 because both overflow in f32 while the bounds are finite: a span
+/// wider than `f32::MAX` divides every fraction by infinity, and a step that
+/// fine snaps every value to one end.
+pub fn divides(min: f32, max: f32, step: f32) -> bool {
+   let span = f64::from(max) - f64::from(min);
+   span <= f64::from(f32::MAX) && (step <= 0.0 || span / f64::from(step) <= f64::from(f32::MAX))
+}
+
+/// Whether a track the platform draws itself can reach both of its bounds
+/// in steps of `step` (zero for none).
+///
+/// It [`divides`], and its span is a whole number of steps whose last lands
+/// on `max` as a float does (0 to 7 by 3 ends at 6), or rounds past it, which
+/// a track clamps (-1 to 0 by 0.1 ends at 1.5e-8). The count is let off by a
+/// millionth of itself, as 0.1 does not divide 1 exactly in a float.
+#[must_use]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "the track reports its top in f32, so that is where it has to equal max"
+)]
+pub fn steps_fit(min: f32, max: f32, step: f32) -> bool {
+   /// How far a step count may fall off a whole number, per step.
+   const SLACK: f64 = 1.0e-6;
+   if !divides(min, max, step) {
+      return false;
+   }
+   if step <= 0.0 {
+      return true;
+   }
+   let steps = (f64::from(max) - f64::from(min)) / f64::from(step);
+   let whole = steps.round();
+   whole >= 1.0
+      && (steps - whole).abs() <= SLACK * whole
+      && f64::mul_add(whole, f64::from(step), f64::from(min)) as f32 >= max
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +855,16 @@ pub enum PageKind {
       value: f32,
       marks: Vec<SliderMark>,
    },
+   /// Two thumbs on one track over `min..=max` in `step`s, the low end kept
+   /// under the high one. A drag reports [`PageEvent::Dragged`]. Drawn by the
+   /// platform itself, so it carries no marks.
+   Range {
+      min:    f32,
+      max:    f32,
+      step:   f32,
+      low:    f32,
+      high:   f32,
+   },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {
       entries:  Vec<SelectEntry>,
@@ -489,6 +880,42 @@ pub enum PageKind {
       text:  String,
       color: Option<u32>,
    },
+   /// Plugin-set colors carry a revision so queued picks cannot overwrite a
+   /// reset.
+   ColorPicker {
+      color:    u32,
+      revision: u64,
+   },
+   ColorSwatches {
+      color:    u32,
+      default:  u32,
+      presets:  Vec<u32>,
+      revision: u64,
+   },
+   /// Discord markup drawn like a message.
+   Markup(String),
+   /// The first child with its siblings floating over it on hover.
+   HoverRow,
+   /// The first child in a column `width` wide with the others beside it, each
+   /// side at most `height` tall and scrolling on its own.
+   Panes {
+      width:  u32,
+      height: u32,
+   },
+   /// The first child, whose right click menu lists the others.
+   ContextMenu,
+   /// Text tabs, the picked one underlined. Picks report [`PageEvent::Typed`]
+   /// like a select.
+   Tabs {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// Discord's icon for server `guild`, `size` points or the next smaller
+   /// size Discord has.
+   ServerIcon {
+      guild: u64,
+      size:  u32,
+   },
 }
 
 /// A tick under a [`PageKind::Slider`].
@@ -498,16 +925,25 @@ pub struct SliderMark {
    pub label: Option<String>,
 }
 
-/// A page control only the client's own component draws, which a platform
-/// offers where it has that component.
+/// A page control a platform draws only where it can: most are the client's
+/// own component, so a platform offers them where it has that component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageControl {
    Segmented,
    Progress,
    Slider,
+   Range,
    Radio,
    Checkbox,
    Badge,
+   ColorPicker,
+   ColorSwatches,
+   Markup,
+   HoverRow,
+   Panes,
+   ContextMenu,
+   ServerIcon,
+   Tabs,
 }
 
 /// What the user did on a wasm plugin's page.
@@ -516,6 +952,19 @@ pub enum PageEvent {
    Pressed(u32),
    Toggled(u32, bool),
    Typed(u32, String),
+   Picked {
+      node:     u32,
+      color:    u32,
+      revision: u64,
+   },
+   /// A range's pair in its own units, with the scale the drag was drawn on,
+   /// so a drag on a scale the plugin has since replaced is dropped.
+   Dragged {
+      node:  u32,
+      low:   f32,
+      high:  f32,
+      scale: [u32; 3],
+   },
    Dismissed,
 }
 
@@ -551,6 +1000,21 @@ pub enum MenuTarget {
    Channel,
    /// A server in the server list.
    Guild,
+   /// The toolbar over a hovered message, where a row is a button.
+   MessageToolbar,
+   /// A server folder in the server list.
+   Folder,
+   /// The menu where you set your status, on yourself.
+   Status,
+}
+
+/// Which side of one of Discord's own menu rows a plugin's row goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSide {
+   Before,
+   After,
+   /// At the end of the group the row is in.
+   With,
 }
 
 /// A wasm plugin's row in a context menu.
@@ -605,6 +1069,15 @@ pub struct WasmCompletions {
    pub rows:   Vec<Completion>,
 }
 
+/// Messages a wasm plugin folds into one row for each run of them, by the
+/// texts that row has for one message and for more, `{count}` in them.
+#[derive(Clone, Debug)]
+pub struct MessageFold {
+   pub id:    u64,
+   pub one:   String,
+   pub other: String,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -621,12 +1094,14 @@ pub struct ThemeInfo {
    pub author:      Option<String>,
 }
 
-/// Colors or fonts a wasm plugin sets, taken back by the id it set them with.
+/// Colors, fonts or message timestamps a wasm plugin sets, taken back by the
+/// id it set them with.
 #[derive(Clone, Debug)]
 pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
+   Timestamps(crate::timestamps::Timestamps),
 }
 
 /// A picker under the message box whose presses plugins take.
@@ -650,6 +1125,33 @@ pub struct TapModifiers {
    pub shift: bool,
 }
 
+/// The lens over the media viewer's picture while it is pressed, as each
+/// press starts it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageLens {
+   /// How many times as large the lens shows the picture, from 1 to 50.
+   pub zoom:     f64,
+   /// The lens across, in pixels, from 50 to 1000.
+   pub size:     f64,
+   /// Zoom per wheel notch (0.1 to 5). Shift changes the size by 100 times this value.
+   pub speed:    f64,
+   /// Turning the wheel up adds.
+   pub inverted: bool,
+   pub square:   bool,
+   /// Shows the picture's pixels unsmoothed.
+   pub nearest:  bool,
+}
+
+/// Keys held down in Discord's window, as a click on a message saw them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "each field is one key")]
+pub struct HeldKeys {
+   pub backspace: bool,
+   pub shift:     bool,
+   pub ctrl:      bool,
+   pub alt:       bool,
+}
+
 /// What a phone draws in place of gg sans.
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
@@ -661,6 +1163,7 @@ pub enum Face {
 /// A hold a platform handed out, which it takes back by the same value.
 #[derive(Clone, Copy, Debug)]
 pub enum Holding {
+   StreamCodecs(u64),
    Tweak(u64),
    Hidden(u64),
 }
@@ -746,11 +1249,66 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   /// Changes whether the account shares the games it plays, through Discord's
+   /// own user settings update. Desktop only.
+   fn set_game_activity(&self, _shown: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Turns the account's switch `key`, a dotted settings key like
+   /// `status.show_current_game`, on or off through Discord's own user
+   /// settings update. Desktop only.
+   fn set_account_switch(&self, _key: &str, _on: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Mutes, deafens or leaves voice the way Discord's own buttons do.
+   /// Desktop only.
+   fn voice(&self, _action: VoiceAction) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Starts Go Live on `source`, or switches the running stream to it, the
+   /// way the Go Live window's source tiles do. `sound` overrides Discord's
+   /// saved Go Live sound for this start.
+   fn share_screen(&self, _source: &str, _sound: Option<bool>) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Stops stream `key` the way its tile's stop does.
+   fn stop_stream(&self, _key: &str) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// What the account's last Go Live start shared, from any path, which is
+   /// the running stream's while one runs.
+   fn last_share(&self) -> Option<Share> {
+      None
+   }
+
+   /// The sources Go Live can share.
+   fn share_sources(&self) -> Result<ShareSources, DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
    /// The account in front, on a platform that keeps several signed in at
    /// once. Plugin hooks ask from Discord's own threads, so it reads only
    /// what the platform already holds and never calls into Discord.
    fn front_account(&self) -> FrontAccount {
       FrontAccount::Untracked
+   }
+
+   /// Whether a client signed in as `user` runs now, which tells the account
+   /// Discord's switcher names from one it no longer runs. False where the
+   /// platform can't tell.
+   fn runs_account(&self, _user: u64) -> bool {
+      false
+   }
+
+   /// Whether all gateway and history traffic belongs to this one user.
+   /// A platform serving multiple accounts must verify that it has just one.
+   fn only_account(&self, _user: u64) -> bool {
+      cfg!(any(target_os = "android", target_os = "ios"))
    }
 
    /// The OS and CPU plugins are matched against, as `std::env::consts`
@@ -828,7 +1386,13 @@ pub trait Platform: Sync {
 
    /// The Discord build this runs in, as `web/discord.json` and the site's
    /// `discord_loaders` name it, when the platform reads one.
-   fn discord_build(&self) -> Option<String> {
+   fn discord_build(&self) -> Option<DiscordBuild> {
+      None
+   }
+
+   /// The UTC day the running Discord's source was committed, `YYYY-MM-DD`,
+   /// which plugins' `min-discord` is compared to, when the platform reads one.
+   fn discord_date(&self) -> Option<String> {
       None
    }
 
@@ -896,6 +1460,26 @@ pub trait Platform: Sync {
 
    fn remove_shortcut(&self, _id: u64) {}
 
+   /// Like [`Self::add_shortcut`] for wasm shortcut `id`, but in any app and
+   /// also without Ctrl or Alt, and the focused app still gets the key.
+   fn add_global_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn remove_global_shortcut(&self, _id: u64) {}
+
+   /// Starts taking the next key pressed with its modifiers in any app, which
+   /// no app sees, as a shortcut for plugin `owner` to hold, for `timeout`.
+   /// Returns the wait for it, which may run on another thread: `None` for
+   /// Escape, the time running out, or [`Self::cancel_shortcut_recording`].
+   /// Dropping the wait unrun ends the recording.
+   fn record_shortcut(&self, _owner: &str, _timeout: Duration) -> Result<ShortcutWait, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Ends the recording plugin `owner` started, which then takes no key.
+   fn cancel_shortcut_recording(&self, _owner: &str) {}
+
    /// Whether this platform can draw wasm user panels now.
    fn user_panels(&self) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -906,6 +1490,33 @@ pub trait Platform: Sync {
    fn show_user_panel(&self, _id: u64, _panel: Option<&PanelSpec>) {}
 
    fn remove_user_panel(&self, _id: u64) {}
+
+   /// Sets the custom sections shown above Direct Messages in the desktop Home
+   /// DM list, for registration `id`, until [`Self::remove_dm_list`].
+   fn set_dm_list(&self, _id: u64, _layout: DmListLayoutSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Replaces the Home DM list layout previously set as `id`.
+   fn update_dm_list(&self, _id: u64, _layout: DmListLayoutSpec) {}
+
+   fn remove_dm_list(&self, _id: u64) {}
+
+   /// Draws `page` as a floating panel over Discord's own window. Desktop
+   /// only, and `close_page` and `update_page` take it as any page.
+   fn open_floating_panel(
+      &self,
+      _id: u64,
+      _page: &PageSpec,
+      _look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Changes an open floating panel in place. Desktop only.
+   fn set_floating_panel(&self, _id: u64, _look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
@@ -926,6 +1537,16 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// What the open channel's message box holds, or `None` without one to read.
+   fn composer_text(&self) -> Option<String> {
+      None
+   }
+
+   /// Starts `gesture` on `message` as a double tap that picked it would.
+   fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Registers a wasm plugin's slash command with the platform's `/` list.
    fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
       Err(CommandRefusal::NotOnThisPlatform)
@@ -941,6 +1562,17 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Opens the picture at `url` in the client's media viewer.
+   fn open_image(&self, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// The client's own text for each intl key of `asked` in the language it
+   /// shows, or the English beside it.
+   fn discord_texts(&self, asked: &[(String, String)]) -> Vec<String> {
+      asked.iter().map(|(_, english)| english.clone()).collect()
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -953,6 +1585,28 @@ pub trait Platform: Sync {
 
    fn let_go(&self, _holding: Holding) {}
 
+   /// Discord's bundled sounds, like `message1`.
+   fn sounds(&self) -> Result<Vec<String>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Plays `source` in place of sound `name` for plugin `plugin`, until
+   /// [`Self::let_go`].
+   fn replace_sound(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _source: SoundSource,
+   ) -> Result<Holding, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks plugin `plugin`'s user for a sound file and keeps it for sound
+   /// `name`. Blocks.
+   fn import_sound(&self, _plugin: &str, _name: &str) -> Result<bool, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -962,6 +1616,32 @@ pub trait Platform: Sync {
    /// join reaches [`crate::wasm_voice_join`].
    fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Magnifies the media viewer's picture under the pointer while it is
+   /// pressed, or stops. The zoom and size a press ends with reach
+   /// [`crate::wasm_lens_changed`] with the id that came with its lens.
+   fn image_lens(&self, _lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns single clicks on messages on or off. On, each reaches
+   /// [`crate::wasm_message_click`].
+   fn message_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns clicks on the "(edited)" mark of messages on or off. On, it
+   /// points, and each click reaches [`crate::wasm_edited_click`].
+   fn edited_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+
+   /// The keys held down in Discord's window right now, `None` where the OS
+   /// can't tell.
+   fn keys_held(&self) -> Option<HeldKeys> {
+      None
    }
 
    /// Whether wasm plugins take `picker`'s presses, through
@@ -981,6 +1661,16 @@ pub trait Platform: Sync {
 
    fn open_themes_folder(&self) -> Result<(), LookError> {
       Err(LookError::NotOnThisPlatform)
+   }
+
+   /// Show an existing export directory in the file manager. Blocks.
+   fn show_folder(&self, _dir: &Path) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Native Save As dialog. Blocks until the user chooses a path or cancels.
+   fn save_path(&self, _suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
@@ -1059,6 +1749,12 @@ pub trait Platform: Sync {
 
    fn action_removed(&self, _action: &WasmAction) {}
 
+   /// Moves action `id`'s row next to Discord's own row named `row`, like
+   /// `mark-read`, in the menus that have it.
+   fn place_action(&self, _id: u64, _side: MenuSide, _row: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Adds `action` to the GIF picker's menu. Pressing it reaches
    /// [`crate::wasm_gif_press`].
    fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {
@@ -1073,6 +1769,20 @@ pub trait Platform: Sync {
    }
 
    fn completions_removed(&self, _id: u64) {}
+
+   /// Takes `fold`, with no messages in it until [`Self::fold_updated`].
+   fn fold_added(&self, _fold: MessageFold) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn fold_updated(&self, _id: u64, _messages: Vec<u64>) {}
+
+   fn fold_removed(&self, _id: u64) {}
+
+   /// Whether this client has a place to draw `decoration`.
+   fn supports_decoration(&self, _decoration: Decoration) -> Result<(), UiRefusal> {
+      Ok(())
+   }
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 
@@ -1100,4 +1810,29 @@ pub trait Platform: Sync {
    /// Forgets what `decorator` drew for item `id`, or for every item, and
    /// asks it again.
    fn redecorate(&self, _decorator: &WasmDecorator, _id: Option<u64>) {}
+}
+
+#[cfg(test)]
+mod tests {
+   use super::ShortcutSpec;
+
+   #[test]
+   fn a_shortcut_reads_back_what_its_label_says() {
+      let spec = ShortcutSpec {
+         key:   "t".into(),
+         ctrl:  true,
+         shift: true,
+         alt:   false,
+      };
+      let label = spec.label();
+      assert!(label.ends_with("+Shift+T"), "{label}");
+      assert_eq!(ShortcutSpec::parse(&label), Some(spec));
+      assert_eq!(
+         ShortcutSpec::parse("alt + PageDown").map(|spec| spec.key),
+         Some("pagedown".into())
+      );
+      for refused in ["", "T", "Shift+T", "Ctrl+", "Ctrl+A+B", "Ctrl++"] {
+         assert_eq!(ShortcutSpec::parse(refused), None, "{refused}");
+      }
+   }
 }

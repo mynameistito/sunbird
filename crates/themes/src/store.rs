@@ -21,6 +21,14 @@ use crate::{
    spec::ThemeSpec,
 };
 
+/// Sunbird's own settings for a theme, beside its `@param`s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookSettings {
+   /// Radius scale in percent, 100 leaving radii as Discord draws them.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub radius: Option<u16>,
+}
+
 /// Persisted theme configuration in `<sunbird-home>/themes.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeConfig {
@@ -32,6 +40,9 @@ pub struct ThemeConfig {
    /// its own while another shows.
    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
    pub settings:  BTreeMap<String, Picked>,
+   /// Sunbird's own settings for each theme, by file.
+   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+   pub looks:     BTreeMap<String, LookSettings>,
 }
 
 impl ThemeConfig {
@@ -39,6 +50,18 @@ impl ThemeConfig {
    #[must_use]
    pub fn picked(&self, file: &str) -> Picked {
       self.settings.get(file).cloned().unwrap_or_default()
+   }
+
+   /// Sunbird's own settings for `file`.
+   #[must_use]
+   pub fn look(&self, file: &str) -> LookSettings {
+      self.looks.get(file).copied().unwrap_or_default()
+   }
+
+   /// `file`'s radius scale in percent.
+   #[must_use]
+   pub fn radius(&self, file: &str) -> u16 {
+      self.look(file).radius.unwrap_or(100)
    }
 }
 
@@ -127,10 +150,15 @@ pub fn list_themes(dir: &Path) -> Vec<InstalledTheme> {
 /// Reads `themes.json`, returning defaults when missing or unreadable.
 #[must_use]
 pub fn load_config(path: &Path) -> ThemeConfig {
+   read_config(path).unwrap_or_default()
+}
+
+/// Edits must not replace an unreadable configuration with defaults.
+pub fn read_config(path: &Path) -> io::Result<ThemeConfig> {
    match fs::read_to_string(path) {
-      Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-      Err(err) if err.kind() == ErrorKind::NotFound => ThemeConfig::default(),
-      Err(_) => ThemeConfig::default(),
+      Ok(raw) => serde_json::from_str(&raw).map_err(Into::into),
+      Err(err) if err.kind() == ErrorKind::NotFound => Ok(ThemeConfig::default()),
+      Err(err) => Err(err),
    }
 }
 
@@ -244,6 +272,64 @@ mod tests {
          Some(Color::rgba(122, 162, 247, 128))
       );
       assert_eq!(parse_css_color("transparent"), Some(Color::TRANSPARENT));
+      // BetterDiscord channel triplets (Dark Matter --accent: 37, 172, 232).
+      assert_eq!(
+         parse_css_color("37, 172, 232"),
+         Some(Color::rgb(37, 172, 232))
+      );
+      assert_eq!(parse_css_color("0,0,0"), Some(Color::rgb(0, 0, 0)));
+      assert_eq!(parse_css_color("300, 400, 0"), None);
+      assert_eq!(parse_css_color("37, 172"), None);
+      assert_eq!(parse_css_color("32px"), None);
+      assert_eq!(parse_css_color("inset 0 -1px 0 0 rgba(0, 0, 0, 0.3)"), None);
+      assert_eq!(parse_css_color("url('https://example.com/bg.png')"), None);
+      // oklch (Midnight accent scale).
+      assert_eq!(parse_css_color("oklch(1 0 0)"), Some(Color::WHITE));
+      assert_eq!(parse_css_color("oklch(0 0 0)"), Some(Color::rgb(0, 0, 0)));
+      assert_eq!(
+         parse_css_color("oklch(0.5 0 0)"),
+         Some(Color::rgb(99, 99, 99))
+      );
+      assert_eq!(
+         parse_css_color("oklch(70% 0.15 240)"),
+         Some(Color::rgb(38, 169, 241))
+      );
+      assert_eq!(
+         parse_css_color("oklch(0.5 0 0 / 50%)"),
+         Some(Color::rgba(99, 99, 99, 128))
+      );
+      assert_eq!(parse_css_color("oklch(0.5 0)"), None);
+      // CSS whitespace (tab, newline) separates oklch arguments too.
+      assert_eq!(
+         parse_css_color("oklch(70%\n0.15\t240)"),
+         parse_css_color("oklch(70% 0.15 240)")
+      );
+      // color-mix in hsl (Midnight derived accents).
+      assert_eq!(
+         parse_css_color("color-mix(in hsl, #ff0000 50%, #0000ff)"),
+         Some(Color::rgba(255, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in hsl, #ff0000 25%, #0000ff)"),
+         Some(Color::rgba(128, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in srgb, #ff0000, #0000ff)"),
+         None
+      );
+      // Prelude spacing is whitespace, not the exact string "in hsl".
+      assert_eq!(
+         parse_css_color("color-mix(in  hsl, #ff0000 50%, #0000ff)"),
+         Some(Color::rgba(255, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in\thsl, #ff0000 50%, #0000ff)"),
+         parse_css_color("color-mix(in hsl, #ff0000 50%, #0000ff)")
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in hsl longer, #ff0000, #0000ff)"),
+         None
+      );
       let hsl = parse_css_color("hsl(240deg, 100%, 50%)").expect("hsl");
       assert_eq!(hsl, Color::rgb(0, 0, 255));
       assert_eq!(Color::rgb(20, 20, 30).readable_foreground(), Color::WHITE);
@@ -373,9 +459,14 @@ mod tests {
          active:    Some("dracula.theme.css".to_owned()),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
          settings:  BTreeMap::new(),
+         looks:     BTreeMap::from([("dracula.theme.css".to_owned(), LookSettings {
+            radius: Some(0),
+         })]),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let loaded = load_config(&cfg_path);
+      assert_eq!(loaded.radius("dracula.theme.css"), 0);
+      assert_eq!(loaded.radius("other.theme.css"), 100);
       assert_eq!(loaded, cfg);
 
       let spec = load_active_spec(&themes_dir, &loaded).expect("active spec");
@@ -397,6 +488,17 @@ mod tests {
    }
 
    #[test]
+   fn editing_distinguishes_a_missing_config_from_a_broken_one() {
+      let dir = temp_dir("read-config");
+      let path = dir.join("themes.json");
+      assert_eq!(read_config(&path).expect("new config"), ThemeConfig::default());
+      fs::write(&path, "{").expect("broken config");
+      assert!(read_config(&path).is_err());
+      assert_eq!(load_config(&path), ThemeConfig::default());
+      let _ = fs::remove_dir_all(dir);
+   }
+
+   #[test]
    fn gives_the_active_theme_its_saved_settings() {
       let dir = temp_dir("settings");
       let themes_dir = dir.join("themes");
@@ -414,6 +516,7 @@ mod tests {
             "ink.theme.css".to_owned(),
             Picked::from([("bg".to_owned(), serde_json::json!("#101010"))]),
          )]),
+         looks:     BTreeMap::new(),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let saved = fs::read_to_string(&cfg_path).expect("read");

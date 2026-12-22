@@ -20,8 +20,8 @@
 //! still parse as the rows the harness's Discord writes. It only reads, and
 //! exits 1 when one of them does not hold.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
-//! moment and fails on a place the client refused it or when Discord drew
-//! none of its decorations, which needs a channel with messages on screen.
+//! moment and checks the message decorations. Keep a channel with a text
+//! message and its header on screen.
 
 use std::{
    collections::BTreeMap,
@@ -33,6 +33,7 @@ use std::{
       PathBuf,
    },
    process::{
+      self,
       Command,
       ExitCode,
    },
@@ -45,6 +46,7 @@ use std::{
       },
    },
    thread,
+   time::Duration,
 };
 
 use misstep::{
@@ -61,11 +63,15 @@ use plugin_harness::{
    Session,
 };
 
+/// When `live` gives up on a client. `nix/live-windows.nix` kills the guest at 900 seconds, and a
+/// client whose debug shell stalls makes every request wait 40, so the run ends itself first and
+/// the guest still prints the launcher's output.
+const LIVE_DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 660 } else { 420 });
+
 const USAGE: &str =
    "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> [plugin]\n       \
     plugin-harness probe <host:port> [canary <canary.wasm> | buttons]\n       plugin-harness \
-    serve <host:port>\n       plugin-harness live <host:port> <data folder> <fake host:port> \
-    <client> <canary.wasm>\n       plugin-harness sign-in <data folder>";
+    live <host:port> <data folder> <microcord host:port> <client> <canary.wasm>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
@@ -78,7 +84,7 @@ fn main() -> misstep::Result<ExitCode> {
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
          live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
       },
-      [live, shell, data, fake, client, canary] if live == "live" => {
+      [live, shell, data, api, client, canary] if live == "live" => {
          let canary = fs::read(canary).with_context(|| canary.clone())?;
          let seed = match env::var("SUNBIRD_LIVE_SEED") {
             Ok(seed) => seed.parse::<u64>().context("SUNBIRD_LIVE_SEED is not a number")?,
@@ -88,22 +94,19 @@ fn main() -> misstep::Result<ExitCode> {
          let setup = Live {
             shell,
             data: Path::new(data),
-            fake,
+            microcord: plugin_harness::Microcord::load(Path::new(data), api)?,
             client,
             canary: &canary,
             seed,
          };
          // Printed first, since a step that never happens ends the run with no report.
          println!("seed  {seed}");
+         thread::spawn(|| {
+            thread::sleep(LIVE_DEADLINE);
+            println!("FAIL  the client was still not done after {} s", LIVE_DEADLINE.as_secs());
+            process::exit(1);
+         });
          Ok(tell(&setup.run()?))
-      },
-      [serve, address] if serve == "serve" => {
-         plugin_harness::serve(address).with_context(|| address.clone())?;
-         Ok(ExitCode::SUCCESS)
-      },
-      [account, data] if account == "sign-in" => {
-         plugin_harness::sign_in(Path::new(data)).with_context(|| data.clone())?;
-         Ok(ExitCode::SUCCESS)
       },
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {
@@ -248,7 +251,10 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
          .filter_map(|line| line.split(' ').next().map(str::to_owned))
          .collect::<Vec<String>>()
    };
-   let first = calls();
+   // A start's async calls finish in any order, and a request it skips while
+   // one is in flight may run twice when that one finished first, so only
+   // which calls it made must match.
+   let first = calls().into_iter().collect::<std::collections::BTreeSet<_>>();
 
    session.turn(false)?;
    let kept = session.kept();
@@ -261,7 +267,10 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
    if let PluginState::Failed(message) = session.state()? {
       return Ok(Err(format!("turned on again: {message}")));
    }
-   let again = calls().split_off(stopped);
+   let again = calls()
+      .split_off(stopped)
+      .into_iter()
+      .collect::<std::collections::BTreeSet<_>>();
    if again != first {
       return Ok(Err(format!(
          "turned on again, it called {again:?} where its first start called {first:?}"

@@ -133,7 +133,9 @@ pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
 /// experiment lookup, and returns `None` while the gate state is unset, so the
 /// dispatcher's entry guard finds the dispatcher and its one call names the
 /// evaluator. The patcher's on-disk rewrite and the runtime hook both target the
-/// evaluator, matching what the name anchor returned on earlier builds.
+/// evaluator, matching what the name anchor returned on earlier builds. The call
+/// is read off the dispatcher's own steps, since a patched APK's evaluator opens
+/// with `mov w0, #1; ret` and [`Func::calls`] drops that as an outlined stub.
 fn by_prelude(ix: &Index<'_>) -> Found<usize> {
    let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
    // Thumb leaves its compares undecoded, so the arm64 override check (`cmn x,
@@ -171,7 +173,14 @@ fn by_prelude(ix: &Index<'_>) -> Found<usize> {
       .heads(12, entry_guard)
       .into_iter()
       .filter(|dispatcher| returns_none_early(ix, dispatcher))
-      .filter_map(|dispatcher| dispatcher.calls().into_iter().find(|&callee| is_evaluator(callee)))
+      .filter_map(|dispatcher| {
+         dispatcher.steps().into_iter().find_map(|step| {
+            match step.op {
+               Op::Call(callee) if is_evaluator(callee) => Some(callee),
+               _ => None,
+            }
+         })
+      })
       .collect::<Vec<usize>>();
    funcs.sort_unstable();
    funcs.dedup();

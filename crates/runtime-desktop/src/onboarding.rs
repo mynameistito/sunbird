@@ -28,7 +28,6 @@ use crate::{
    },
    modal::{
       self,
-      ModalButton,
       ModalSection,
       PageModalSpec,
    },
@@ -112,24 +111,14 @@ fn spec() -> PageModalSpec {
             config.auto_update,
             |config, on| config.auto_update = on,
          ),
-         ModalSection::Buttons {
-            title:   None,
-            buttons: vec![ModalButton {
-               label:    "Save & Continue".to_owned(),
-               danger:   false,
-               primary:  true,
-               on_press: Arc::new(|| {
-                  modal::close_page(PAGE.load(Ordering::Acquire));
-                  finish();
-               }),
-            }],
-         },
       ],
+      frames:   Vec::new(),
    }
 }
 
 fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
    config::update(change);
+   config::save_or_report();
    if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
       // An `AppKit` panel can't be rebuilt in place, so it is reopened with
       // the new state; closing the old one saves it, which is harmless.

@@ -88,6 +88,27 @@ pub fn kept() -> bool {
    ORIG_CLIENT_POLL.get().is_some()
 }
 
+/// The client of the account in front, which a local write such as a setting
+/// change applies to, or the only client kept when Discord has not named one.
+///
+/// Multiple accounts without a matching client return none rather than risk
+/// changing another account's settings.
+pub fn for_front() -> Option<usize> {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let front = phoenix_runtime::state()
+      .and_then(|state| phoenix_runtime::store::front_account(&state.files_dir()))
+      .and_then(|id| id.parse::<u64>().ok());
+   if let Some(user) = front
+      && let Some(arc) = kept
+         .iter()
+         .copied()
+         .find(|&arc| !credentials_in(arc, user).is_empty())
+   {
+      return Some(arc);
+   }
+   (kept.len() == 1).then(|| kept[0])
+}
+
 /// How far into a client's `ArcInner` its session is looked for. 2.0.100825
 /// keeps it at 0x338 on Linux.
 const SESSION_SPAN: usize = 0x800;
@@ -113,6 +134,20 @@ pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
       .into_iter()
       .flat_map(|arc| credentials_in(arc, user))
       .collect()
+}
+
+/// Only a single verified client lets an HTTP response name a gateway store.
+pub fn only(user: u64) -> bool {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+   matches!(kept.as_slice(), [arc] if !credentials_in(*arc, user).is_empty())
+}
+
+/// Whether a kept client is signed in as `user`.
+pub fn runs(user: u64) -> bool {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   kept
+      .into_iter()
+      .any(|arc| !credentials_in(arc, user).is_empty())
 }
 
 /// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds

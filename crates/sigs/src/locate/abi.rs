@@ -69,7 +69,7 @@ impl Abi {
          let Some(reg) = ix.isa.arg(index + shift) else {
             break;
          };
-         if let Some(at) = dereferenced(ix, &steps, reg) {
+         if let Some(at) = flow::dereferenced(ix.isa, &steps, reg) {
             return Err(format!(
                "{name} {func:#x} reads through its argument {index} at {at:#x}, where Sunbird \
                 passes a length"
@@ -78,17 +78,6 @@ impl Abi {
       }
       Ok(())
    }
-}
-
-/// Where `steps` first read or write through what `entry` held on entry.
-fn dereferenced(ix: &Index<'_>, steps: &[Step], entry: Reg) -> Option<usize> {
-   let mut found = None;
-   flow::follow(ix.isa, steps, entry, |step, holds| {
-      if found.is_none() && base(step.op).is_some_and(holds) {
-         found = Some(step.at);
-      }
-   });
-   found
 }
 
 /// Whether `steps` use what `entry` held on entry at all: through it, store
@@ -105,28 +94,9 @@ fn touched(ix: &Index<'_>, steps: &[Step], entry: Reg) -> bool {
             } => holds(value),
             Op::StorePair { values, .. } => values.iter().any(|&value| holds(value)),
             Op::Offset { base, .. } => holds(base),
-            op => base(op).is_some_and(holds),
+            op => flow::base(op).is_some_and(holds),
          } || ((flow::calls(step) || matches!(step.op, Op::Jump(_)) || flow::jumps_away(step))
             && (0..32).any(holds));
    });
    used
-}
-
-/// The register `op` reads or writes memory through.
-const fn base(op: Op) -> Option<Reg> {
-   match op {
-      Op::Load { base, .. }
-      | Op::LoadIndexed { base, .. }
-      | Op::Store { base, .. }
-      | Op::LoadPair { base, .. }
-      | Op::StorePair { base, .. }
-      | Op::VecLoad { base, .. }
-      | Op::VecStore { base, .. }
-      | Op::VecLoadPair { base, .. }
-      | Op::VecStorePair { base, .. }
-      | Op::CmpMem { base, .. }
-      | Op::TestMem { base, .. }
-      | Op::Atomic { base, .. } => Some(base),
-      _ => None,
-   }
 }

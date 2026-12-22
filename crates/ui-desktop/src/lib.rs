@@ -7,6 +7,7 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
@@ -53,6 +54,9 @@ pub struct TrayConfig {
    pub on_check_updates: Option<Arc<dyn Fn() + Send + Sync>>,
    /// Restarts Discord with every plugin off for one start.
    pub on_safe_restart:  Option<Arc<dyn Fn() + Send + Sync>>,
+   /// Whether the icon shows at start; [`set_tray_icon`] changes it later.
+   /// The hotkeys work either way.
+   pub show_icon:        bool,
 }
 
 /// What the tray menu offers, the same on every OS.
@@ -193,11 +197,40 @@ pub enum Autostart {
    Minimized,
 }
 
+/// Where the pointer is and whether its primary button is held.
+///
+/// Coordinates are in the points GPUI lays out in, from whatever origin the
+/// OS reports: a drag only ever uses the difference between two readings, so
+/// the origin never matters and no window has to be resolved.
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer {
+   pub x:            f32,
+   pub y:            f32,
+   pub primary_down: bool,
+}
+
 /// The OS primitives a desktop backend provides. The defaults are what a
 /// target without a backend gets.
 trait DesktopHost {
    fn copy(_text: &str) -> Result<(), Error> {
       Err(Error::Unsupported)
+   }
+
+   /// The pointer now, for dragging an element GPUI gives no move events.
+   /// `None` leaves dragging off rather than guessing a position.
+   fn pointer() -> Option<Pointer> {
+      None
+   }
+
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      None
+   }
+
+   /// Discord's own window in points, which is what a floating element is
+   /// placed inside. `None` where this OS cannot find it.
+   fn window_size() -> Option<(f32, f32)> {
+      None
    }
 
    /// Opens a URL or local path with the system handler. Callers have
@@ -206,9 +239,9 @@ trait DesktopHost {
       Err(Error::Unsupported)
    }
 
-   /// Asks for one file matching `pick` with the native picker.
-   fn pick_path(_pick: &Pick) -> Option<PathBuf> {
-      None
+   /// A suggested name switches the native picker from Open to Save As.
+   fn pick_path(_pick: &Pick, _save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      Err(Error::Unsupported)
    }
 
    fn notify(_title: &str, _body: &str) {}
@@ -229,6 +262,10 @@ trait DesktopHost {
 
    /// Starts the tray and hotkeys after [`config`] is set.
    fn start_tray() {}
+
+   /// Adds or removes the tray icon to match [`tray_icon_shown`], from any
+   /// thread without waiting.
+   fn sync_tray_icon() {}
 
    /// Shows a native warning box and waits until it is dismissed.
    fn alert(_title: &str, _body: &str) {}
@@ -273,10 +310,30 @@ fn config() -> Option<&'static TrayConfig> {
    CONFIG.get()
 }
 
+/// Whether the user wants the tray icon. Backends read it each time they
+/// add or remove the icon, so racing changes end on the last one.
+static TRAY_ICON: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(
+   not(any(windows, target_os = "linux", target_os = "macos")),
+   allow(dead_code, reason = "no tray backend on this target")
+)]
+fn tray_icon_shown() -> bool {
+   TRAY_ICON.load(Ordering::Acquire)
+}
+
 /// Starts the desktop system tray icon, which opens `DevTools`.
 pub fn start_tray(config: TrayConfig) {
+   TRAY_ICON.store(config.show_icon, Ordering::Release);
    let _ = CONFIG.set(config);
    Os::start_tray();
+}
+
+/// Shows or hides the tray icon (the menu bar icon on macOS) without a
+/// restart. Never waits, so Discord's UI thread may call it.
+pub fn set_tray_icon(shown: bool) {
+   TRAY_ICON.store(shown, Ordering::Release);
+   Os::sync_tray_icon();
 }
 
 /// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where
@@ -365,6 +422,11 @@ impl Pick {
       label:      "Themes",
       extensions: &["css", "json"],
    };
+   pub const PLUGIN_LIST: Self = Self {
+      title:      "Import Sunbird Plugin List (.json)",
+      label:      "Plugin Lists",
+      extensions: &["json"],
+   };
    /// Any file, for a plugin command that takes one.
    pub const ANY: Self = Self {
       title:      "Choose a File for the Command",
@@ -391,14 +453,66 @@ impl Pick {
 /// Opens the native OS file picker for one file matching `pick`.
 #[must_use]
 pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
-   Os::pick_path(pick)
+   Os::pick_path(pick, None).ok().flatten()
+}
+
+/// Asks where to save a new file. Blocks until the user chooses or cancels.
+pub fn save_path(suggested: &str) -> Result<Option<PathBuf>, Error> {
+   let pick = Pick {
+      title: "Save As",
+      ..Pick::ANY
+   };
+   Os::pick_path(&pick, Some(suggested))
+}
+
+/// The pointer now, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn pointer() -> Option<Pointer> {
+   Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
+}
+
+/// Whether this OS can answer [`pointer`] at all: Linux only once the
+/// runtime handed in its reader.
+#[must_use]
+pub fn has_pointer() -> bool {
+   cfg!(any(windows, target_os = "macos")) || SOURCE.get().is_some()
+}
+
+/// What answers [`pointer`] on Linux, where neither this crate nor GPUI has a
+/// reader of its own. The runtime hooks libwayland-client and libxcb for its
+/// shortcuts and keeps the pointer from the same events, so it hands that
+/// reader in rather than this crate linking a display library.
+static SOURCE: OnceLock<fn() -> Option<Pointer>> = OnceLock::new();
+
+/// Sets what [`pointer`] answers on Linux. Only the first source counts, and
+/// every other OS asks its own API and ignores it.
+pub fn set_pointer_source(source: fn() -> Option<Pointer>) {
+   let _ = SOURCE.set(source);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pointer_source() -> Option<Pointer> {
+   SOURCE.get().and_then(|source| source())
+}
+
+/// Discord's own window in points, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn window_size() -> Option<(f32, f32)> {
+   Os::window_size()
 }
 
 /// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to
 /// install (`(file_name, bytes)`).
 #[must_use]
 pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
-   let path = Os::pick_path(&Pick::PLUGIN)?;
+   let path = pick_path(&Pick::PLUGIN)?;
    let name = path.file_name()?.to_string_lossy().into_owned();
    let bytes = std::fs::read(&path).ok()?;
    Some((name, bytes))

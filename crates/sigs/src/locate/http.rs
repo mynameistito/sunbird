@@ -707,7 +707,7 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
 }
 
 /// The element width of an x86 `rep movs` string copy.
-fn rep_width(image: &Image<'_>, step: &Step) -> Option<usize> {
+pub(super) fn rep_width(image: &Image<'_>, step: &Step) -> Option<usize> {
    let width = match step.native {
       Native::X86(iced_x86::Mnemonic::Movsb) => 1,
       Native::X86(iced_x86::Mnemonic::Movsq) => 8,
@@ -1123,12 +1123,15 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
    let (_, end) = image
       .function_bounds(alloc)
       .ok_or("__rust_alloc has no bounds")?;
-   // Windows links a range extension thunk between the two.
-   let after = if thunk_target(image, end).is_some() {
-      end + 12
-   } else {
-      end
-   };
+   // Windows links range extension thunks between the two, two of them and
+   // alignment padding on arm64 2.0.101557.
+   let mut after = end;
+   while thunk_target(image, after).is_some() {
+      after += 12;
+   }
+   while after % 16 != 0 && image.read(after, 4) == Some(&[0; 4]) {
+      after += 4;
+   }
    if let Some((next, next_end)) = image.function_bounds(after)
       && next == after
       && frees(next, next_end)
@@ -1748,9 +1751,16 @@ fn drops_response(ix: &Index<'_>, glue: &Func<'_>, arg: Reg) -> Option<Vec<(usiz
 /// variant (0 `Ok`, 1 `Err`, 2 pending) and the client's `Arc` or the
 /// error in two registers.
 pub fn client_new(ix: &Index<'_>) -> Found<usize> {
-   ix.literal(b"Client::new must run on a tokio runtime")
-      .one("Client::new")
-      .map(|func| func.start)
+   let named = ix.literal(b"Client::new must run on a tokio runtime");
+   // macOS x86-64 2.0.101557 drops the message. The poll still reads the
+   // status page variable and panics in `construct.rs`.
+   let found = if named.is_empty() {
+      ix.literal(b"DISCORD_DESKTOP_STATUS_PAGE_URL")
+         .and(&ix.source("client/src/client/construct.rs"))
+   } else {
+      named
+   };
+   found.one("Client::new").map(|func| func.start)
 }
 
 #[cfg(test)]

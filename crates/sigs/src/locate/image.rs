@@ -287,6 +287,13 @@ pub(super) fn reads_before_writing(
                Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
             )
          },
+         Op::Select { if_true, if_false, .. } => {
+            isa.zero() != Some(reg) && (if_true == reg || if_false == reg)
+         },
+         Op::Test { lhs, rhs, .. } | Op::Logic { lhs, src: rhs, .. } => {
+            isa.zero() != Some(reg) && (lhs == reg || rhs == Value::Reg(reg))
+         },
+         Op::LogicMem { dst, base, .. } => dst == reg || base == reg,
          Op::Other if matches!(step.native, Native::Arm64(Insn::Cset { .. })) => false,
          Op::Other => {
             step.writeback.is_some_and(|(base, _)| base == reg)
@@ -296,6 +303,7 @@ pub(super) fn reads_before_writing(
          },
          Op::Call(_)
          | Op::Jump(_)
+         | Op::SetCond { .. }
          | Op::Addr { .. }
          | Op::Global { .. }
          | Op::VecGlobal { .. }

@@ -21,6 +21,7 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
       Value,
       flow::{
          self,
@@ -69,6 +70,34 @@ fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
    Ok(())
 }
 
+/// Whether the copy at `at` fills the slot the builder returns: from 2.0.101557
+/// on Linux the slot stays in a callee-saved register across paths, so only the
+/// `mov rdi, reg; memcpy; mov rax, reg; ret` around the copy names it.
+fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
+   let Some(dest) = ix.isa.arg(0) else {
+      return false;
+   };
+   let ret = ix.isa.ret();
+   let Some(slot) = steps[..at].iter().rev().take(4).find_map(|step| {
+      match step.op {
+         Op::Move { dst, src } if dst == dest => Some(src),
+         _ => None,
+      }
+   }) else {
+      return false;
+   };
+   let tail = &steps[at + 1..];
+   let Some(end) = tail.iter().position(|step| step.op == Op::Ret) else {
+      return false;
+   };
+   tail[..end]
+      .iter()
+      .all(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_)))
+      && tail[..end]
+         .iter()
+         .any(|step| step.op == Op::Move { dst: ret, src: slot })
+}
+
 /// Both x64 builders take twelve integer-class words, including the return
 /// slot. The original slot is saved in the prologue and receives the final
 /// state copy.
@@ -104,15 +133,14 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       copies(ix, &steps, &regs)
          .into_iter()
          .filter_map(|copy| {
-            let Val::Spilled { slot, bias: 0 } = copy.dest else {
+            let into_out = match copy.dest {
+               Val::Spilled { slot, bias: 0 } => saved_out.contains(&slot),
+               _ => copies_returned(ix, &steps, copy.step),
+            };
+            let Val::Stack(src) = copy.src else {
                return None;
             };
-            let Val::Stack(src) = regs[copy.step][6] else {
-               return None;
-            };
-            (saved_out.contains(&slot)
-               && matches!(steps[copy.step].native, Native::X86(Mnemonic::Movsb)))
-            .then_some((copy.len, src))
+            into_out.then_some((copy.len, src))
          })
          .collect(),
       "autocomplete return copy",
@@ -150,16 +178,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       (query, STRING),
       (items, STRING),
    ])?;
-   let ItemDrop {
-      strings: [first, second],
-      absent,
-   } = item_drop(ix, build, item_size)?;
-   let rewrites = |at| rewrites_mention(ix, &steps, at);
-   let (label, insert) = match (rewrites(first), rewrites(second)) {
-      (false, true) => (first, second),
-      (true, false) => (second, first),
-      _ => return Err("autocomplete insert String is not the one a mention rewrites".into()),
-   };
+   let (label, insert, absent) = labelled_drop(ix, &steps, build, item_size)?;
    Ok(Autocomplete {
       build,
       state_size,
@@ -231,6 +250,22 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
                Reg::try_from(ins.memory_base().number()).ok()?,
                isize::try_from(ins.memory_displacement64().cast_signed()).ok()?,
             );
+         } else if ins.mnemonic() == Mnemonic::Cmp
+            && trigger_field.is_some()
+            && query.is_none()
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_index() == Register::None
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register().is_gpr64()
+         {
+            // From 2.0.101557 the query's equality is inlined, comparing its
+            // length first.
+            let len = field(
+               i,
+               Reg::try_from(ins.memory_base().number()).ok()?,
+               isize::try_from(ins.memory_displacement64().cast_signed()).ok()?,
+            )?;
+            query = Some(len.checked_sub(16)?);
          } else if ins.mnemonic() == Mnemonic::Imul
             && query.is_some()
             && ins.op_count() == 3
@@ -260,7 +295,35 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    None
 }
 
-/// How deep [`item_drop`] looks below the builder for the item's drop glue.
+/// The label, insert and absent fields of the item drop whose insert String
+/// a mention rewrites, which tells it from other drops of the same size.
+fn labelled_drop(
+   ix: &Index<'_>,
+   steps: &[crate::index::Step],
+   build: usize,
+   size: usize,
+) -> Found<(usize, usize, Vec<usize>)> {
+   let rewrites = |at| rewrites_mention(ix, steps, at);
+   let mut drops = item_drops(ix, build, size);
+   let picks = drops
+      .iter()
+      .enumerate()
+      .filter_map(|(at, drop)| {
+         let [first, second] = drop.strings;
+         match (rewrites(first), rewrites(second)) {
+            (false, true) => Some((at, first, second)),
+            (true, false) => Some((at, second, first)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let [(at, label, insert)] = picks[..] else {
+      return Err(format!("autocomplete item drops: {drops:x?}"));
+   };
+   Ok((label, insert, drops.swap_remove(at).absent))
+}
+
+/// How deep [`item_drops`] looks below the builder for the item's drop glue.
 const DROP_DEPTH: usize = 4;
 
 /// The item's owned fields, read off `drop_in_place::<AutocompleteItem>`,
@@ -273,6 +336,9 @@ const DROP_DEPTH: usize = 4;
 /// option(s):  cmp qword [s], -1; jne string
 /// avatar(a):  cmp qword [a + 8], -1; je ret; a += 8; jmp string
 /// ```
+///
+/// From 2.0.101557 the option drops are inlined as `cmp qword [item + at],
+/// -1; je next; string(item + at)`.
 #[derive(Debug, PartialEq, Eq)]
 struct ItemDrop {
    /// The two plain `String`s, label and insert in some order.
@@ -281,7 +347,7 @@ struct ItemDrop {
    absent:  Vec<usize>,
 }
 
-fn item_drop(ix: &Index<'_>, build: usize, size: usize) -> Found<ItemDrop> {
+fn item_drops(ix: &Index<'_>, build: usize, size: usize) -> Vec<ItemDrop> {
    let mut seen = BTreeSet::new();
    let mut frontier = vec![build];
    let mut found = Vec::new();
@@ -298,10 +364,7 @@ fn item_drop(ix: &Index<'_>, build: usize, size: usize) -> Found<ItemDrop> {
       frontier = next;
    }
    found.dedup();
-   match <[ItemDrop; 1]>::try_from(found) {
-      Ok([drop]) => Ok(drop),
-      Err(found) => Err(format!("autocomplete item drops: {found:x?}")),
-   }
+   found
 }
 
 /// `func` as an item drop, when every call it makes drops one field.
@@ -313,6 +376,7 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
    // Win64 spills the item to its frame and reloads it before each call.
    let mut spills = HashMap::new();
    let mut fields = Vec::new();
+   let mut guard = None;
    for (step, regs) in steps.iter().zip(&regs) {
       let field = |value: Val| {
          match value {
@@ -336,18 +400,28 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
       let (callee, tail) = match step.op {
          Op::Call(target) => (target, false),
          Op::Jump(target) if !(func.start..func.end).contains(&target) => (target, true),
+         Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value: u64::MAX,
+         } => {
+            guard = field(regs[usize::from(base)]).and_then(|at| at.checked_add(offset));
+            continue;
+         },
          Op::Ret => break,
          _ => continue,
       };
       let field = usize::try_from(field(regs[usize::from(item)])?).ok()?;
-      fields.push((field, func.through_outlined(callee)?));
+      let guard = guard.take().and_then(|at| usize::try_from(at).ok());
+      fields.push((field, func.through_outlined(callee)?, guard));
       if tail {
          break;
       }
    }
    let callees = fields
       .iter()
-      .map(|&(_, callee)| callee)
+      .map(|&(_, callee, _)| callee)
       .collect::<BTreeSet<_>>();
    let string = only(
       callees
@@ -360,9 +434,13 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
    .ok()?;
    let mut strings = Vec::new();
    let mut absent = Vec::new();
-   for (field, callee) in fields {
+   for (field, callee, guard) in fields {
       if callee == string {
-         strings.push(field);
+         match guard {
+            Some(at) if at == field => absent.push(at),
+            Some(_) => return None,
+            None => strings.push(field),
+         }
          continue;
       }
       let niche = niche_at(ix, callee)?;
@@ -447,7 +525,8 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
 
 /// Where the `je` at `steps[je]` goes when the tag loaded just before it is 0
 /// or 1. Build 2498 folds the tags with `cmp tag, 1; adc tag, -1`; build
-/// 100825 with `sub tag, 1` and a `cmov` of zero on borrow, then `test`.
+/// 100825 with `sub tag, 1` and a `cmov` of zero on borrow, then `test`,
+/// which 2.0.101557 loads as `mov tag, [items + index]`.
 fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<usize> {
    let Op::Branch(target) = steps[je].op else {
       return None;
@@ -459,7 +538,11 @@ fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<us
       let code = ix.image.read(step.at, usize::from(step.len))?;
       Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
    };
-   let loads = |at: usize, tag: Reg| matches!(steps[at].op, Op::Load { reg, offset: 0, size: 8, .. } if reg == tag);
+   let loads = |at: usize, tag: Reg| {
+      matches!(steps[at].op,
+         Op::Load { reg, offset: 0, size: 8, .. }
+         | Op::LoadIndexed { reg, offset: 0, size: 8, .. } if reg == tag)
+   };
    let reg = |r: Register| Reg::try_from(r.number()).ok();
    let prev = je.checked_sub(1)?;
    let last = decode(&steps[prev])?;

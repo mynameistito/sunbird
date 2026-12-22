@@ -34,12 +34,16 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::favorite_media::{
+   AnimatedTest,
+   ClickFlag,
    FavoriteMedia,
    GIF_CAP,
    GifLayout,
    POSTER_CONTEXT_CAP,
    POSTER_ELEMENT_CAP,
+   PosterContext,
    PosterStar,
+   RcDrop,
    VIDEO_DIV_CAP,
    VideoContext,
 };
@@ -52,10 +56,10 @@ use crate::gpui::{
 };
 
 type BuildFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
-type StringFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 type AccessoryFn =
    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, u8, u8, u8, usize) -> *mut u8;
 type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
+type ExtensionFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool;
 type RenderFn = unsafe extern "C" fn(
    usize,
    usize,
@@ -78,6 +82,7 @@ type RenderFn = unsafe extern "C" fn(
 /// `(builder, clickable, captures)`, the captures holding the `MediaItem`
 /// second.
 type ClickFn = unsafe extern "C" fn(usize, u8, *const usize) -> usize;
+type ClickPointerFn = unsafe extern "C" fn(usize, *const usize) -> usize;
 type VideoRenderFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
 type FinishFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type ChildrenFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
@@ -93,12 +98,16 @@ type ComponentFn = unsafe extern "C" fn(
 ) -> *mut u8;
 type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
 type CloneFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type ContextDropFn = unsafe extern "C" fn(*mut u8);
+type ProviderFn = unsafe extern "Rust" fn(usize) -> (*const u8, *const usize);
 
 static ORIGINAL: OnceLock<BuildFn> = OnceLock::new();
 static ACCESSORY: OnceLock<AccessoryFn> = OnceLock::new();
 static ANIMATED: OnceLock<AnimatedFn> = OnceLock::new();
+static EXTENSION: OnceLock<ExtensionFn> = OnceLock::new();
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
 static CLICK: OnceLock<ClickFn> = OnceLock::new();
+static CLICK_POINTER: OnceLock<ClickPointerFn> = OnceLock::new();
 static VIDEO_RENDER: OnceLock<VideoRenderFn> = OnceLock::new();
 static FINISH: OnceLock<FinishFn> = OnceLock::new();
 static COVER: OnceLock<CoverFn> = OnceLock::new();
@@ -162,17 +171,31 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = RENDER.set(orig);
    }
-   // SAFETY: the wrapper tied to the renderer's inverted playback flag takes a
-   // builder, that byte, and a pointer to its captures.
-   if let Some(orig) = unsafe {
-      crate::hook_sret(
-         image,
-         found.clickable,
-         clickable as *const () as usize,
-         "favorite media click",
-      )
-   } {
-      let _ = CLICK.set(orig);
+   match found.click_flag {
+      // SAFETY: the wrapper tied to the renderer's inverted playback flag
+      // takes a builder, that byte, and a pointer to its captures.
+      ClickFlag::Byte => unsafe {
+         if let Some(orig) = crate::hook_sret(
+            image,
+            found.clickable,
+            clickable as *const () as usize,
+            "favorite media click",
+         ) {
+            let _ = CLICK.set(orig);
+         }
+      },
+      // SAFETY: the wrapper's callee takes a builder and captures led by a
+      // pointer to that byte.
+      ClickFlag::Pointer => unsafe {
+         if let Some(orig) = crate::hook_sret(
+            image,
+            found.clickable,
+            clickable_pointer as *const () as usize,
+            "favorite media click",
+         ) {
+            let _ = CLICK_POINTER.set(orig);
+         }
+      },
    }
    install_video(image, &found);
    install_poster(image, &found);
@@ -192,16 +215,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // and the embed helper's call to the same test, which decides for linked
    // images.
    for site in [found.animated_call, found.embed_animated_call] {
-      // SAFETY: the test takes two borrowed strs and a flag.
-      if let Some(orig) = unsafe {
-         crate::hook_call(
-            image,
-            site,
-            animated as *const () as usize,
-            "favorite media animated",
-         )
-      } {
-         let _ = ANIMATED.set(orig);
+      match found.animated_test {
+         // SAFETY: the test takes two borrowed strs and a flag.
+         AnimatedTest::Pick => unsafe {
+            if let Some(orig) = crate::hook_call(
+               image,
+               site,
+               animated as *const () as usize,
+               "favorite media animated",
+            ) {
+               let _ = ANIMATED.set(orig);
+            }
+         },
+         // SAFETY: the test takes the URL and the `gif` extension as strs.
+         AnimatedTest::Extension => unsafe {
+            if let Some(orig) = crate::hook_call(
+               image,
+               site,
+               animated_extension as *const () as usize,
+               "favorite media animated",
+            ) {
+               let _ = EXTENSION.set(orig);
+            }
+         },
       }
    }
    // SAFETY: the native accessory selector's arguments for this build's
@@ -256,15 +292,7 @@ fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
 
 fn install_poster(image: &Image<'static>, found: &FavoriteMedia) {
    let Some(poster) = &found.poster else {
-      let shared = found
-         .video
-         .as_ref()
-         .is_some_and(|video| matches!(video.context, VideoContext::Shared(_)));
-      if shared {
-         log::info!("favorite poster: the video context is shared, posters get no star");
-      } else {
-         log::warn!("favorite poster: not located on this build, posters get no star");
-      }
+      log::warn!("favorite poster: not located on this build, posters get no star");
       return;
    };
    // SAFETY: the locator checked this call returns the cover it takes first,
@@ -283,10 +311,11 @@ fn install_poster(image: &Image<'static>, found: &FavoriteMedia) {
 
 pub fn ready() -> bool {
    ORIGINAL.get().is_some()
-      && ANIMATED.get().is_some()
+      && (ANIMATED.get().is_some() || EXTENSION.get().is_some())
       && ACCESSORY.get().is_some()
       && RENDER.get().is_some()
-      && CLICK.get().is_some()
+      && (CLICK.get().is_some() || CLICK_POINTER.get().is_some())
+      && gpui::allocator().is_some()
 }
 
 pub fn enable(on: bool) {
@@ -352,6 +381,14 @@ impl<'a> Favorite<'a> {
    /// A `GifFavorite` whose Strings borrow these values, for the star
    /// selector, which only reads and copies them.
    fn borrowed(&self, layout: &GifLayout) -> Scratch<GIF_CAP> {
+      self.metadata(layout, <[u8]>::as_ptr)
+   }
+
+   fn metadata(
+      &self,
+      layout: &GifLayout,
+      mut data: impl FnMut(&[u8]) -> *const u8,
+   ) -> Scratch<GIF_CAP> {
       let mut out = Scratch::zeroed();
       let strings = [
          (Some(layout.url), &self.key),
@@ -360,7 +397,7 @@ impl<'a> Favorite<'a> {
       ];
       for (at, string) in strings {
          if let Some(at) = at {
-            out.put(at, [string.len(), string.as_ptr() as usize, string.len()]);
+            out.put(at, [string.len(), data(string) as usize, string.len()]);
          }
       }
       out.put(layout.width, self.width);
@@ -369,30 +406,17 @@ impl<'a> Favorite<'a> {
       out
    }
 
-   /// Writes these values over the absent `GifFavorite` at `at`, as Strings
-   /// Discord owns.
-   ///
-   /// # Safety
-   ///
-   /// `at` holds `layout.size` writable bytes owning nothing, and `clone` is
-   /// Discord's `String::from(&str)`.
-   unsafe fn write(&self, at: *mut u8, layout: &GifLayout, clone: StringFn) {
-      // SAFETY: the caller's guarantees; the constructor copies each slice.
-      unsafe {
-         at.write_bytes(0, layout.size);
-         clone(at.add(layout.url), self.key.as_ptr(), self.key.len());
-         clone(at.add(layout.src), self.src.as_ptr(), self.src.len());
-         if let Some(gif_src) = layout.gif_src {
-            clone(at.add(gif_src), self.src.as_ptr(), self.src.len());
+   /// Discord drops each String separately, even when `src` and `gif_src` are equal.
+   fn owned(&self, layout: &GifLayout, alloc: gpui::AllocOrOomFn) -> Scratch<GIF_CAP> {
+      self.metadata(layout, |bytes| {
+         // SAFETY: both URLs are nonempty. Discord's alloc_or_oom returns a fresh
+         // buffer for the requested alignment and size or aborts.
+         unsafe {
+            let dst = alloc(1, bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst
          }
-         at.add(layout.width)
-            .cast::<u32>()
-            .write_unaligned(self.width);
-         at.add(layout.height)
-            .cast::<u32>()
-            .write_unaligned(self.height);
-         at.add(layout.video).write(u8::from(self.video));
-      }
+      })
    }
 }
 
@@ -455,6 +479,22 @@ extern "C" fn animated(
    }
    // SAFETY: the builder passes a live, initialized URL slice.
    still_image(unsafe { std::slice::from_raw_parts(url, len) })
+}
+
+/// [`animated`] for builds whose caller picks the URL and passes `gif`.
+extern "C" fn animated_extension(
+   url: *const u8,
+   url_len: usize,
+   ext: *const u8,
+   ext_len: usize,
+) -> bool {
+   // SAFETY: forwards the builder's arguments unchanged.
+   let original = unsafe { EXTENSION.wait()(url, url_len, ext, ext_len) };
+   if original || !ENABLED.load(Ordering::Acquire) || url.is_null() || url_len > 64 * 1024 {
+      return original;
+   }
+   // SAFETY: the builder passes a live, initialized URL slice.
+   still_image(unsafe { std::slice::from_raw_parts(url, url_len) })
 }
 
 fn still_image(url: &[u8]) -> bool {
@@ -535,20 +575,18 @@ unsafe fn populate(vector: *mut u8, found: &FavoriteMedia) {
    let Some((items, len)) = (unsafe { raw_slice(vector, 1024) }) else {
       return;
    };
-   // SAFETY: the locator identified the host's String::from(&str) constructor.
-   // Its allocator must own strings later freed by Discord.
-   let clone: StringFn = unsafe { std::mem::transmute(found.string_from_slice) };
+   let Some(alloc) = gpui::allocator() else { return };
    for index in 0..len {
       // SAFETY: index is within the live Vec and the locator verified its
       // stride.
-      unsafe { populate_item(items.add(index * found.item_size), found, clone) };
+      unsafe { populate_item(items.add(index * found.item_size), found, alloc) };
    }
 }
 
 /// Gives a promoted still attachment the GIF metadata its star saves. Embeds
 /// are left alone: Discord treats an embed with GIF metadata as a GIF embed,
 /// which no longer opens the media viewer.
-unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: StringFn) {
+unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, alloc: gpui::AllocOrOomFn) {
    // SAFETY: the locator bounds all these fields within the live MediaItem, and
    // the favorite and animation start with their validated Option niches.
    let (favorite, promoted, width, height) = unsafe {
@@ -571,12 +609,11 @@ unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: StringFn) {
    let Some(url) = (unsafe { http_string(item.add(found.url)) }) else {
       return;
    };
+   let owned = Favorite::of_src(url, width, height, false).owned(&found.gif, alloc);
+   // SAFETY: the absent favorite owns nothing. The locator bounds its slot
+   // and the scratch buffer to the same decoded size.
+   unsafe { std::ptr::copy_nonoverlapping(owned.as_ptr(), favorite, found.gif.size) };
    promote(url);
-   // SAFETY: the optional metadata was absent, so it owns no strings to drop,
-   // and the parent MediaItem stays untouched until the writes finish.
-   unsafe {
-      Favorite::of_src(url, width, height, false).write(favorite, &found.gif, clone);
-   }
 }
 
 unsafe fn dimension(field: *const u8) -> Option<u32> {
@@ -640,6 +677,27 @@ extern "C" fn clickable(builder: usize, clickable: u8, captures: *const usize) -
    };
    // SAFETY: forwards Discord's arguments with only the click flag changed.
    unsafe { CLICK.wait()(builder, clickable, captures) }
+}
+
+/// [`clickable`] for builds that inline the wrapper, whose callee reads the
+/// flag through the first capture.
+extern "C" fn clickable_pointer(builder: usize, captures: *const usize) -> usize {
+   // SAFETY: the captures lead with a pointer to the closure's own flag byte,
+   // then hold the MediaItem third.
+   unsafe {
+      if !captures.is_null()
+         && ENABLED.load(Ordering::Acquire)
+         && let flag = captures.read() as *mut u8
+         && !flag.is_null()
+         && flag.read() == 0
+         && FOUND
+            .get()
+            .is_some_and(|found| promoted_image(captures.add(2).read() as *const u8, found))
+      {
+         flag.write(1);
+      }
+      CLICK_POINTER.wait()(builder, captures)
+   }
 }
 
 extern "C" fn render(
@@ -780,12 +838,10 @@ unsafe fn add_video_star(root: *mut u8, component: *const u8, app: usize, found:
    let (context, favorite, id) = unsafe {
       let context = match video.context {
          VideoContext::Field(at) => component.add(at),
-         VideoContext::Shared(at) => {
-            let value = component.add(at).cast::<*const u8>().read_unaligned();
-            let vtable = component.add(at + 8).cast::<*const usize>().read_unaligned();
-            // An `Rc` value follows its two counts, padded to its alignment.
-            value.add(((vtable.add(2).read_unaligned() - 1) & !15) + 16)
-         },
+         VideoContext::Shared(at) => rc_value(
+            component.add(at).cast::<*const u8>().read_unaligned(),
+            component.add(at + 8).cast::<*const usize>().read_unaligned(),
+         ),
       };
       if context.cast::<u32>().read_unaligned() == video.no_accessory {
          return;
@@ -835,6 +891,17 @@ unsafe fn add_video_star(root: *mut u8, component: *const u8, app: usize, found:
    }
 }
 
+/// The value of the `Rc<dyn _>` at `rc` with `vtable`.
+///
+/// # Safety
+///
+/// `rc` and `vtable` are a live `Rc<dyn _>`.
+const unsafe fn rc_value(rc: *const u8, vtable: *const usize) -> *const u8 {
+   // SAFETY: a `dyn` vtable holds drop, size, then align. An `Rc` value
+   // follows its two counts, padded to its alignment.
+   unsafe { rc.add(((vtable.add(2).read_unaligned() - 1) & !15) + 16) }
+}
+
 struct Star {
    context:  Scratch<POSTER_CONTEXT_CAP>,
    favorite: Favorite<'static>,
@@ -844,17 +911,50 @@ struct Star {
 impl Drop for Star {
    fn drop(&mut self) {
       if let Some(poster) = FOUND.get().and_then(|found| found.poster.as_ref()) {
-         // SAFETY: Discord's clone filled the context in `new`.
+         let drop = match poster.context {
+            PosterContext::Copied { drop, .. } => RcDrop::Full(drop),
+            PosterContext::Shared { drop, .. } => drop,
+         };
+         let context = self.context.as_mut_ptr();
+         // SAFETY: the clone or provider gave us one owned context on the UI thread.
          unsafe {
-            std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(poster.context_drop)(
-               self.context.as_mut_ptr(),
-            );
+            if let Some(target) = release_target(context, drop) {
+               std::mem::transmute::<usize, ContextDropFn>(target)(context);
+            }
          }
       }
    }
 }
 
+/// # Safety
+/// For `Last`, the slot owns one strong count of a live Rc on this thread.
+unsafe fn release_target(context: *const u8, drop: RcDrop) -> Option<usize> {
+   match drop {
+      RcDrop::Full(target) => Some(target),
+      RcDrop::Last(target) => {
+         // SAFETY: the Rc's first word is its strong count.
+         let strong = unsafe { &*context.cast::<*const Cell<usize>>().read_unaligned() };
+         strong.set(strong.get() - 1);
+         (strong.get() == 0).then_some(target)
+      },
+   }
+}
+
 impl Star {
+   /// The accessory context, which starts with its tag.
+   const fn accessory(&self, context: PosterContext) -> *const u8 {
+      match context {
+         PosterContext::Copied { .. } => self.context.as_ptr(),
+         PosterContext::Shared { .. } => {
+            // SAFETY: `new` wrote the `Rc<dyn _>` the Star owns.
+            unsafe {
+               let [rc, vtable] = self.context.as_ptr().cast::<[usize; 2]>().read_unaligned();
+               rc_value(rc as *const u8, vtable as *const usize)
+            }
+         },
+      }
+   }
+
    /// # Safety
    ///
    /// `media` holds the running renderer's live item and accessory context.
@@ -864,10 +964,6 @@ impl Star {
          return None;
       }
       let video = found.video.as_ref()?;
-      // SAFETY: the context starts with the tag the locator read.
-      if unsafe { media.context.cast::<u32>().read_unaligned() } == video.no_accessory {
-         return None;
-      }
       // SAFETY: a live MediaItem with the fields the locator validated.
       let favorite = unsafe {
          let favorite = item.add(found.favorite);
@@ -893,12 +989,30 @@ impl Star {
          favorite: favorite.into_owned(),
          id:       media.id,
       });
-      // SAFETY: the clone writes `context_size` bytes, within the buffer.
-      unsafe {
-         std::mem::transmute::<usize, CloneFn>(poster.context_clone)(
-            star.context.as_mut_ptr(),
-            media.context,
-         );
+      match poster.context {
+         // SAFETY: the clone writes `size` bytes, within the buffer.
+         PosterContext::Copied { clone, .. } => unsafe {
+            std::mem::transmute::<usize, CloneFn>(clone)(star.context.as_mut_ptr(), media.context);
+         },
+         // SAFETY: the locator read the provider's `&dyn _` and method from the
+         // builder's own call on this context. The new `Rc` fits the buffer.
+         PosterContext::Shared { data, method, .. } => unsafe {
+            let provider = media.context.add(data).cast::<usize>().read_unaligned();
+            let vtable = media.context.add(data + 8).cast::<*const u8>().read_unaligned();
+            let method = vtable.add(method).cast::<usize>().read_unaligned();
+            let (rc, rc_vtable) = std::mem::transmute::<usize, ProviderFn>(method)(provider);
+            star.context.as_mut_ptr().cast::<[usize; 2]>().write_unaligned([
+               rc as usize,
+               rc_vtable as usize,
+            ]);
+         },
+      }
+      // SAFETY: the context starts with the tag the locator read. Dropping the
+      // Star releases it.
+      if unsafe { star.accessory(poster.context).cast::<u32>().read_unaligned() }
+         == video.no_accessory
+      {
+         return None;
       }
       Some(star)
    }
@@ -925,12 +1039,20 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
    // Discord frees the `Rc`, and drops the Star through `STAR_VTABLE`.
    let rc = gpui::alloc_rc_u64(Box::into_raw(star) as u64)?;
    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
-   // SAFETY: the locator checked these; the component takes the Rc and node,
-   // and the push moves the `element_size`-byte component into the cover.
+   // SAFETY: the locator checked the constructors. The component takes the
+   // Rc and fallback, and the push moves the component into the cover.
    unsafe {
-      let fallback =
-         std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new)();
-      std::mem::transmute::<usize, ComponentFn>(poster.component)(
+      let node_new = std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new);
+      let child = node_new();
+      let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+      let fallback = if let Some(tag) = poster.component.box_tag {
+         boxed.put(0, tag);
+         boxed.put(8, gpui::alloc_box_usize(child)?);
+         boxed.as_mut_ptr() as usize
+      } else {
+         child
+      };
+      std::mem::transmute::<usize, ComponentFn>(poster.component.build)(
          element.as_mut_ptr(),
          key.as_ptr(),
          key.len(),
@@ -961,12 +1083,13 @@ unsafe extern "C" fn call_star(
    let star = unsafe { &*data.read() };
    let element = if ENABLED.load(Ordering::Acquire)
       && let Some(found) = FOUND.get()
+      && let Some(poster) = &found.poster
    {
       let metadata = star.favorite.borrowed(&found.gif);
       // SAFETY: the Star's own context and Strings, and the rendering App.
       unsafe {
          star_layer(
-            star.context.as_ptr(),
+            star.accessory(poster.context),
             metadata.as_ptr(),
             star.id,
             app,
@@ -988,10 +1111,21 @@ unsafe extern "C" fn call_star(
 mod tests {
    use phoenix_sigs::locate::favorite_media::GifLayout;
 
-   use super::{
-      Favorite,
-      still_image,
-   };
+   use super::{Cell, Favorite, RcDrop, release_target, still_image};
+
+   #[test]
+   fn only_the_last_poster_releases_the_shared_context() {
+      let strong = Cell::new(2usize);
+      let rc = &raw const strong;
+      let slot = (&raw const rc).cast();
+      // SAFETY: the slot points to the live count for both releases.
+      unsafe {
+         assert_eq!(release_target(slot, RcDrop::Full(1)), Some(1));
+         assert_eq!(release_target(slot, RcDrop::Last(2)), None);
+         assert_eq!(release_target(slot, RcDrop::Last(2)), Some(2));
+      }
+      assert_eq!(strong.get(), 0);
+   }
 
    #[test]
    fn only_still_image_paths_are_promoted() {
@@ -1021,6 +1155,41 @@ mod tests {
       );
       let external = b"https://images-ext-1.discordapp.net/external/x/a.png";
       assert_eq!(&*Favorite::of_src(external, 1, 1, false).key, external);
+   }
+
+   #[test]
+   fn owned_metadata_copies_each_string_into_its_own_allocation() {
+      use std::cell::RefCell;
+
+      thread_local! {
+         static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+      }
+      unsafe extern "C" fn alloc(_align: usize, size: usize) -> *mut u8 {
+         let mut bytes = vec![0; size];
+         let ptr = bytes.as_mut_ptr();
+         BUFFERS.with_borrow_mut(|buffers| buffers.push(bytes));
+         ptr
+      }
+
+      let layout = GifLayout {
+         url:     0,
+         src:     24,
+         gif_src: Some(48),
+         width:   72,
+         height:  76,
+         video:   80,
+         size:    88,
+      };
+      let url = b"https://example.com/a.png";
+      let owned = Favorite::of_src(url, 640, 480, false).owned(&layout, alloc);
+      BUFFERS.with_borrow_mut(|buffers| {
+         assert_eq!(buffers.len(), 3);
+         for (field, buffer) in [0, 24, 48].into_iter().zip(buffers.drain(..)) {
+            assert_eq!(buffer, url);
+            let ptr = buffer.as_ptr().addr().to_ne_bytes();
+            assert_eq!(owned.bytes()[field + 8..field + 16], ptr);
+         }
+      });
    }
 
    #[test]

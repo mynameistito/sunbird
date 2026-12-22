@@ -51,7 +51,9 @@ use phoenix_sigs::locate::commands::{
    BuiltinTable,
    CHOICE_INTEGER,
    Callee,
+   Clear,
    OptionLayout,
+   TYPED_FIELDS,
    entry,
    option,
 };
@@ -82,9 +84,11 @@ type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
 type RunnerFn = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
 type ClearFn = unsafe extern "C" fn(Word, Word, Word) -> Word;
+type HandlersFn = unsafe extern "C" fn(*mut usize, usize) -> *mut usize;
 /// Rust's ABI, a `&str` or `Rc<[T]>` back in two registers.
 type NameFn = unsafe fn(*const u8) -> Pair;
 type TypedFn = unsafe fn(*mut u8) -> Pair;
+type TypedFieldsFn = unsafe fn(Word, Word, Word, Word, Word, Word, Word, Word, Word) -> Pair;
 type ListFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word, Word) -> *mut u8;
 type UsedFn = unsafe extern "C" fn(Word, Word, *const u8, *const u8, usize, Word);
 type PushFn = unsafe extern "C" fn(*mut u8, *const u8) -> Word;
@@ -147,6 +151,7 @@ static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
 static RUNNER: OnceLock<RunnerFn> = OnceLock::new();
 static NAME: OnceLock<NameFn> = OnceLock::new();
 static TYPED: OnceLock<TypedFn> = OnceLock::new();
+static TYPED_UNPACKED: OnceLock<TypedFieldsFn> = OnceLock::new();
 static BROWSE: OnceLock<ListFn> = OnceLock::new();
 static USED: OnceLock<UsedFn> = OnceLock::new();
 /// One per chained slice of options on builds that keep a copy each.
@@ -188,10 +193,72 @@ struct State {
    layout:   Option<OptionLayout>,
    sections: Option<BuiltinSections>,
    convert:  ConvertFn,
-   clear:    ClearFn,
+   clear:    DraftClear,
    ok_tag:   Option<usize>,
    /// `/shrug`'s id, which every plugin command's entry starts out with.
    shrug:    String,
+}
+
+/// Discord's draft clear, called directly or, where the runner inlines it,
+/// through the composer's handler that [`Clear::Lookup`] reads.
+#[derive(Clone, Copy)]
+enum DraftClear {
+   Call(ClearFn),
+   Lookup {
+      handlers:   HandlersFn,
+      handler_at: usize,
+   },
+}
+
+impl DraftClear {
+   fn new(clear: Clear) -> Result<Self, &'static str> {
+      Ok(match clear {
+         // SAFETY: the located clear, called as the runner calls it.
+         Clear::Call(clear) => Self::Call(unsafe { std::mem::transmute::<usize, ClearFn>(clear) }),
+         Clear::Lookup { lookup, handler_at } => {
+            let lookup = if lookup.slot_x8 {
+               crate::sret_wrap(lookup.func)?
+            } else {
+               lookup.func
+            };
+            Self::Lookup {
+               // SAFETY: the located lookup, spelled with its slot first.
+               handlers: unsafe { std::mem::transmute::<usize, HandlersFn>(lookup) },
+               handler_at,
+            }
+         },
+      })
+   }
+
+   /// # Safety
+   ///
+   /// The message box, draft and context the runner was handed.
+   unsafe fn call(self, ui: Word, draft: Word, cx: Word) {
+      match self {
+         // SAFETY: as the runner calls it, per the caller.
+         Self::Call(clear) => {
+            unsafe { clear(ui, draft, cx) };
+         },
+         Self::Lookup {
+            handlers,
+            handler_at,
+         } => {
+            // Discord's inlined clear gives the lookup a 0x68-byte slot.
+            let mut out = [0_usize; 32];
+            // SAFETY: `cx` points at the composer's handle, read and passed
+            // to the lookup as the inlined clear does.
+            unsafe { handlers(out.as_mut_ptr(), *(cx.assume_init() as *const usize)) };
+            if out[0] == 0 {
+               return;
+            }
+            // SAFETY: the handler the composer keeps, called as the runner
+            // calls it.
+            let handler = unsafe { std::mem::transmute::<usize, ClearFn>(out[handler_at / WORD]) };
+            // SAFETY: as above.
+            unsafe { handler(ui, draft, cx) };
+         },
+      }
+   }
 }
 
 /// The table copy the listing collects from. Copies are leaked and never
@@ -250,14 +317,28 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let sections = crate::located::BUILTIN_SECTIONS
       .get(ix)
       .inspect_err(|err| log::warn!("built-in commands: {err}, so they list as Built-In"))
-      .ok();
-   let convert = if code.convert.slot_x8 {
-      crate::sret_wrap(code.convert.func)
+      .ok()
+      .filter(|sections| {
+         let valid = sections_fit(&code, sections);
+         if !valid {
+            log::warn!(
+               "built-in commands: section layout doesn't fit ({sections:x?}), so they list as \
+                Built-In"
+            );
+         }
+         valid
+      });
+   let convert = if code.make.slot_x8 {
+      crate::sret_wrap(code.make.func)
    } else {
-      Ok(code.convert.func)
+      Ok(code.make.func)
    };
    let convert = match convert {
       Ok(convert) => convert,
+      Err(err) => return off(&err),
+   };
+   let clear = match DraftClear::new(run.clear) {
+      Ok(clear) => clear,
       Err(err) => return off(&err),
    };
    if let Err(why) = fits(&table, &code, &run, layout.as_ref(), choices.as_ref()) {
@@ -286,8 +367,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = STATE.set(State {
       table,
       code,
-      // SAFETY: the located clear, called as the runner calls it.
-      clear: unsafe { std::mem::transmute::<usize, ClearFn>(run.clear) },
+      clear,
       choices,
       layout,
       sections,
@@ -297,6 +377,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ok_tag,
       shrug: format!("-{kind}"),
    });
+}
+
+/// Whether located section offsets and sizes fit before hooking the `/` list.
+const fn sections_fit(code: &BuiltinCode, sections: &BuiltinSections) -> bool {
+   const MAX_SECTION: usize = 0x200;
+   sections.section_size <= MAX_SECTION
+      && sections.section_size.is_multiple_of(WORD)
+      && sections.commands_at + 4 * WORD <= sections.section_size
+      && sections.name_at + 3 * WORD <= sections.section_size
+      && sections.app_id_at + WORD <= sections.section_size
+      && sections.item_size >= code.command_size + 3 * WORD
 }
 
 /// Why the located layouts don't hold together: every field written or read
@@ -424,7 +515,13 @@ unsafe fn hook_lists(
    // SAFETY: forwarded from the caller.
    let sections = sections.filter(|sections| unsafe {
       hook!(image, sections.browse => browse, &BROWSE)
-         && hook!(image, callee(sections.typed) => typed, &TYPED)
+         && match sections.typed_args {
+            1 => hook!(image, callee(sections.typed) => typed, &TYPED),
+            TYPED_FIELDS => {
+               hook!(image, callee(sections.typed) => typed_fields, &TYPED_UNPACKED)
+            },
+            _ => false,
+         }
    });
    (choices, sections)
 }
@@ -714,7 +811,7 @@ const unsafe fn write_word(base: *mut u8, at: usize, value: usize) {
 }
 
 /// `text` as a `String` on Discord's heap, as `(cap, ptr, len)`.
-fn host_string(text: &str) -> Option<[usize; 3]> {
+pub fn host_string(text: &str) -> Option<[usize; 3]> {
    let (Some(alloc), _) = crate::discord::host_allocator() else {
       return None;
    };
@@ -736,7 +833,7 @@ fn host_string(text: &str) -> Option<[usize; 3]> {
 /// # Safety
 ///
 /// `at` is a live `String` of Discord's.
-unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
+pub unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
    let (_, Some(dealloc)) = crate::discord::host_allocator() else {
       return false;
    };
@@ -1879,7 +1976,7 @@ unsafe extern "C" fn runner(
    {
       // SAFETY: Discord's draft clear, with the message box, draft and context
       // the runner was handed, which outlive it.
-      unsafe { (state.clear)(ui, draft, cx) };
+      unsafe { state.clear.call(ui, draft, cx) };
    }
    ran
 }
@@ -2061,7 +2158,30 @@ unsafe fn name(command: *const u8) -> Pair {
 unsafe fn typed(env: *mut u8) -> Pair {
    let orig = orig(&TYPED);
    // SAFETY: forwards the closure's environment.
-   let listed = unsafe { orig(env) };
+   label_typed(unsafe { orig(env) })
+}
+
+/// [`typed`] where the caller unpacks the closure's environment into its
+/// fields.
+#[expect(clippy::too_many_arguments, reason = "Discord's own signature, forwarded")]
+unsafe fn typed_fields(
+   w0: Word,
+   w1: Word,
+   w2: Word,
+   w3: Word,
+   w4: Word,
+   w5: Word,
+   w6: Word,
+   w7: Word,
+   w8: Word,
+) -> Pair {
+   let orig = orig(&TYPED_UNPACKED);
+   // SAFETY: forwards the environment's fields.
+   label_typed(unsafe { orig(w0, w1, w2, w3, w4, w5, w6, w7, w8) })
+}
+
+/// Files plugin commands in a fresh typed list under their own section.
+fn label_typed(listed: Pair) -> Pair {
    if let Some(state) = STATE.get()
       && let Some(sections) = &state.sections
       && !listed.ptr.is_null()
@@ -2379,6 +2499,7 @@ mod tests {
       let code = BuiltinCode {
          collect:      callee,
          convert:      callee,
+         make:         callee,
          matcher:      callee,
          by_id:        callee,
          command_size: 0x238,
@@ -2387,7 +2508,7 @@ mod tests {
       let run = BuiltinRun {
          execute:     callee,
          runner:      callee,
-         clear:       0,
+         clear:       Clear::Call(0),
          result_size: 0x38,
          ok_tag:      None,
       };
@@ -2433,6 +2554,26 @@ mod tests {
          ..layout
       };
       assert!(fits(&table, &code, &run, Some(&wide), Some(&choices)).is_err());
+
+      let valid_sections = BuiltinSections {
+         browse:       callee,
+         typed:        0,
+         typed_args:   1,
+         item_size:    code.command_size + 0x20,
+         section_size: 0x58,
+         builtin_tag:  2,
+         app_tag:      1,
+         app_id_at:    8,
+         name_at:      0x10,
+         commands_at:  0x28,
+      };
+      assert!(sections_fit(&code, &valid_sections));
+      for bad_size in [0x40, 0x54, usize::MAX] {
+         assert!(!sections_fit(&code, &BuiltinSections {
+            section_size: bad_size,
+            ..valid_sections
+         }));
+      }
    }
 
    #[test]

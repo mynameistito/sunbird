@@ -384,7 +384,8 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
       .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 3)
       .filter(|func| {
          let steps = func.steps();
-         if reads_args(ix, &steps) {
+         // macOS x86-64 101557 has a lookalike filling its handles from statics.
+         if reads_args(ix, &steps) || steps.iter().any(|step| matches!(step.op, Op::Global { .. })) {
             return false;
          }
          let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));

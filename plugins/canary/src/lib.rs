@@ -16,12 +16,19 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   host::{
+      now,
+      running_on,
+   },
    log::{
       Level,
       write,
    },
    stores::sql,
-   types::Place,
+   types::{
+      Place,
+      Platform,
+   },
    ui::{
       Action,
       Button,
@@ -52,7 +59,7 @@ const SLOTS: [Slot; 5] = [
    Slot::GifPicker,
 ];
 
-const DECORATIONS: [Decoration; 9] = [
+const DECORATIONS: [Decoration; 10] = [
    Decoration::MessageContent,
    Decoration::MessageContentMarkup,
    Decoration::MessageHeader,
@@ -62,6 +69,7 @@ const DECORATIONS: [Decoration; 9] = [
    Decoration::ChannelStart,
    Decoration::ChannelEnd,
    Decoration::ServerTooltip,
+   Decoration::ComposerCount,
 ];
 
 /// Tags below this are an index into [`DECORATIONS`], and from it on into
@@ -138,6 +146,12 @@ struct Canary;
 )]
 impl Plugin for Canary {
    async fn init() -> Result<(), String> {
+      let client = match running_on() {
+         Platform::Android | Platform::Ios => "mobile",
+         Platform::Windows | Platform::Linux | Platform::Macos => "desktop",
+      };
+
+      say(format!("start {client} {}", now()));
       let mut held = Held::default();
       for (at, slot) in SLOTS.into_iter().enumerate() {
          held._buttons.extend(asked(slot.name(), button(at, slot)));

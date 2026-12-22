@@ -274,12 +274,20 @@ pub fn follow(
          },
          _ => (None, None),
       };
+      // A pair of W registers writes eight bytes total. A spill immediately
+      // past them survives, but a write to either half of the spill kills it.
       let written = match step.op {
-         Op::Store { base, offset, .. } => [Some((base, offset)), None],
-         Op::StorePair { base, offset, .. } => [Some((base, offset)), Some((base, offset + 8))],
-         _ => [None; 2],
+         Op::Store {
+            base, offset, size, ..
+         } => Some((base, offset, isize::from(size))),
+         Op::StorePair {
+            base, offset, size, ..
+         } => Some((base, offset, 2 * isize::from(size))),
+         _ => None,
       };
-      spills.retain(|slot| !written.contains(&Some(*slot)));
+      if let Some((base, offset, bytes)) = written {
+         spills.retain(|&(reg, slot)| reg != base || slot + 8 <= offset || offset + bytes <= slot);
+      }
       copies &= !step.writes;
       if calls(step) && !probes_stack(isa, steps, index) {
          copies &= !isa.caller_saved();
@@ -312,4 +320,61 @@ pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
 #[cfg(not(desktop_locators))]
 pub(crate) const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
    false
+}
+
+/// Where `steps` first read or write through what `entry` held on entry.
+#[must_use]
+pub fn dereferenced(isa: Isa, steps: &[Step], entry: Reg) -> Option<usize> {
+   let mut found = None;
+   follow(isa, steps, entry, |step, holds| {
+      if found.is_none() && base(step.op).is_some_and(holds) {
+         found = Some(step.at);
+      }
+   });
+   found
+}
+
+/// The register `op` reads or writes memory through.
+#[must_use]
+pub const fn base(op: Op) -> Option<Reg> {
+   match op {
+      Op::Load { base, .. }
+      | Op::LoadIndexed { base, .. }
+      | Op::Store { base, .. }
+      | Op::LoadPair { base, .. }
+      | Op::StorePair { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
+      | Op::CmpMem { base, .. }
+      | Op::TestMem { base, .. }
+      | Op::Atomic { base, .. } => Some(base),
+      _ => None,
+   }
+}
+
+#[test]
+fn paired_word_store_only_kills_overlapping_spills() {
+   use crate::index::test_image::{BASE, arm64};
+
+   for (pair, survives) in [(0x2905_5A77, true), (0x2905_DA77, false)] {
+      let code = [
+         0xF900_1A68, // str x8, [x19, #48]
+         0x9400_0010, // bl
+         pair,        // stp w23, w22, [x19, #40] or [x19, #44]
+         0xF940_1A68, // ldr x8, [x19, #48]
+         0xD65F_03C0, // ret
+      ];
+      arm64(&code, |ix| {
+         let steps = ix.func(BASE).unwrap().steps();
+         let mut held = None;
+         follow(ix.isa, &steps, 8, |step, holds| {
+            if step.op == Op::Ret {
+               held = Some(holds(8));
+            }
+         });
+         assert_eq!(held, Some(survives));
+      });
+   }
 }

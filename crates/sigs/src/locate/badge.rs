@@ -24,11 +24,9 @@
 use iced_x86::{
    Decoder,
    DecoderOptions,
-   Mnemonic,
    OpKind,
 };
-
-use phoenix_hook::pattern::Pattern;
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
@@ -37,7 +35,11 @@ use crate::{
       Index,
       Isa,
       Native,
+      Op,
+      Reg,
       Step,
+      Value,
+      op::{Cond, LogicOp},
    },
    locate::CodePatch,
 };
@@ -58,56 +60,72 @@ pub fn unread_badge(ix: &Index<'_>) -> Found<CodePatch> {
 /// Both end in `csel _, badge, wzr, ne`, and some builds put unrelated
 /// instructions between the steps.
 fn arm64(ix: &Index<'_>) -> Found<CodePatch> {
-   let word = |at: usize| {
-      let bytes = ix.image.read(at, 4)?;
-      Some(u32::from_le_bytes(bytes.try_into().ok()?))
-   };
-   let reg = |word: u32, shift: u32| (word >> shift) & 31;
-   // The first of the next `within` instructions after `from` that `matches`.
-   let next = |from: usize, within: usize, matches: &dyn Fn(u32) -> bool| {
-      (1..=within)
-         .map(|step| from + 4 * step)
-         .find(|&at| word(at).is_some_and(matches))
-   };
-   let found = ix
-      .image
-      .scan(Pattern::new("?? ?? 00 71"))
-      .into_iter()
-      .filter(|at| at % 4 == 0)
-      .filter_map(|at| {
-         let compare = word(at)?;
-         if compare & 0xFFFF_FC1F != 0x7100_041F {
-            return None;
-         }
-         let fold = next(at, 2, &|word| word & 0xFFFF_FC00 == 0x1A9F_0400)?;
-         let folds = word(fold)?;
-         let state = reg(compare, 5);
-         let kept = reg(folds, 0);
-         let (tested, mov) = if folds & 0xFFFF_FFE0 == 0x1A9F_07E0 {
-            let or = next(fold, 4, &|word| {
-               word & 0xFFE0_FC00 == 0x2A00_0000
-                  && (reg(word, 5) == kept || reg(word, 16) == kept)
-            })?;
-            let folded = reg(word(or)?, 0);
-            let test = next(or, 3, &|word| word == 0x7200_001F | folded << 5)?;
-            (test, 0x2A1F_03E0 | kept)
-         } else if folds & 0xFFFF_FC00 == 0x1A9F_0400 && reg(folds, 5) != 31 {
-            let test = next(fold, 4, &|word| word == 0x7100_001F | kept << 5)?;
-            (test, 0x2A00_03E0 | reg(folds, 5) << 16 | kept)
-         } else {
-            return None;
-         };
-         next(tested, 3, &|word| word & 0xFFFF_FFE0 == 0x1A9F_1000 | state << 5)?;
-         Some((fold, mov))
-      })
-      .collect::<Vec<_>>();
+   let mut found = Vec::new();
+   for start in applies(ix) {
+      if let Ok(func) = ix.func(start) {
+         let steps = func.steps();
+         found.extend((0..steps.len()).filter_map(|at| override_select(&steps[at..])));
+      }
+   }
    let (at, mov) = crate::one("the badge apply's count override", &found)?;
    CodePatch::at(ix, at, &mov.to_le_bytes())
 }
 
-/// The condition byte of the `cmovne` that re-applies the count after the
-/// setting dropped it.
-fn x86(ix: &Index<'_>) -> Found<CodePatch> {
+fn override_select(steps: &[Step]) -> Option<(usize, u32)> {
+   const ZR: Reg = 31;
+   let Native::Arm64(Insn::CmpImm {
+      rn: state,
+      imm: 1,
+      wide: false,
+   }) = steps.first()?.native
+   else {
+      return None;
+   };
+   let mut rest = steps.iter().skip(1);
+   let (fold, kept, setting) = rest.by_ref().take(2).find_map(|step| {
+      let Op::Select {
+         dst,
+         cond: Cond::Eq,
+         if_true,
+         if_false: ZR,
+         increment: true,
+         size: 4,
+      } = step.op else {
+         return None;
+      };
+
+      Some((step.at, dst, if_true))
+   })?;
+
+   if setting == ZR {
+      let folded = rest.by_ref().take(4).find_map(|step| {
+         if let Op::Logic { op: LogicOp::Or, dst, lhs, src: Value::Reg(rhs), size: 4 } = step.op
+            && (lhs == kept || rhs == kept)
+         {
+            return Some(dst);
+         }
+         None
+      })?;
+
+      let test = Op::Test { lhs: folded, rhs: Value::Imm(1), size: 4 };
+      rest.by_ref().take(3).find(|step| step.op == test)?;
+   } else {
+      rest.by_ref().take(4).find(|step| {
+         matches!(step.native, Native::Arm64(Insn::CmpImm { rn, imm: 0, wide: false }) if rn == kept)
+      })?;
+   }
+
+   rest.take(3).find(|step| {
+      matches!(step.op, Op::Select {
+         cond: Cond::Ne, if_true, if_false: ZR, increment: false, size: 4, ..
+      } if if_true == state)
+   })?;
+
+   let mov = 0x2A00_03E0 | u32::from(setting) << 16 | u32::from(kept);
+   Some((fold, mov))
+}
+
+fn applies(ix: &Index<'_>) -> Vec<usize> {
    // Linux keeps `app badge` unterminated and beside a longer message that
    // starts the same, and from 101321 it folds the setting in a helper the
    // apply calls, so every user of the literal and their callees are searched.
@@ -116,7 +134,13 @@ fn x86(ix: &Index<'_>) -> Found<CodePatch> {
    starts.extend(users.iter().flat_map(Func::calls));
    starts.sort_unstable();
    starts.dedup();
-   let found = starts
+   starts
+}
+
+/// The condition byte of the `cmovne` that re-applies the count after the
+/// setting dropped it.
+fn x86(ix: &Index<'_>) -> Found<CodePatch> {
+   let found = applies(ix)
       .into_iter()
       .filter_map(|start| ix.func(start).ok())
       .flat_map(|func| {
@@ -143,26 +167,24 @@ fn override_cmov(ix: &Index<'_>, window: &[Step]) -> Option<usize> {
    };
    // Between registers the `cmovne` is `0F 45` and a ModRM byte, after a REX
    // prefix for the high registers, so the condition byte is the second last.
-   if !matches!(first.native, Native::X86(Mnemonic::Cmovne))
-      || !matches!(second.native, Native::X86(Mnemonic::Cmovne))
+   let Op::Select {
+      cond: Cond::Ne,
+      if_true: reg,
+      increment: false,
+      size: 4,
+      ..
+   } = first.op else {
+      return None;
+   };
+
+   if first.op != second.op || compare.op != (Op::Cmp { reg, value: 1 })
       || !(3..=4).contains(&second.len)
    {
       return None;
    }
-   let decode = |step: &Step| {
-      let code = ix.image.read(step.at, usize::from(step.len))?;
-      Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
-   };
-   let (first, compare, second) = (decode(first)?, decode(compare)?, decode(second)?);
-   (first.op0_kind() == OpKind::Register
-      && first.op1_kind() == OpKind::Register
-      && second.op0_register() == first.op0_register()
-      && second.op1_register() == first.op1_register()
-      && compare.mnemonic() == Mnemonic::Cmp
-      && compare.op0_kind() == OpKind::Register
-      && compare.op0_register() == second.op1_register()
-      && compare.op1_kind() == OpKind::Immediate8to32
-      && compare.immediate(1) == 1)
-      .then_some(window[2].at + usize::from(window[2].len) - 2)
-      .filter(|&at| ix.image.read(at, 1).is_some_and(|byte| byte == [0x45]))
+
+   let code = ix.image.read(compare.at, usize::from(compare.len))?;
+   let cmp = Decoder::new(64, code, DecoderOptions::NONE).decode();
+   let at = second.at + usize::from(second.len) - 2;
+   (cmp.op1_kind() == OpKind::Immediate8to32 && ix.image.read(at, 1)? == [0x45]).then_some(at)
 }

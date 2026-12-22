@@ -27,11 +27,17 @@ pub enum Prop {
    Edge(Edges, u8, Len),
    Opacity(f32),
    Gap(Len),
+   /// The gap between rows ([`Axis::Height`]) or columns ([`Axis::Width`]).
+   AxisGap(Axis, Len),
+   FlexGrow(f32),
+   FlexShrink(f32),
    Size(Sizes, Axis, Len),
    Position(Placement),
    /// A flexbox keyword, as its place in GPUI's copy of Taffy's enum.
    Flex(Flex, u8),
    Overflow(Overflow),
+   /// `overflow-x` ([`Axis::Width`]) or `overflow-y` ([`Axis::Height`]).
+   AxisOverflow(Axis, Overflow),
    Hidden,
    FontSize(Len),
    LineHeight(Len),
@@ -76,6 +82,7 @@ pub enum Flex {
    AlignItems,
    AlignSelf,
    JustifyContent,
+   Wrap,
 }
 
 impl Flex {
@@ -100,6 +107,7 @@ impl Flex {
                "space-around",
             ])
          },
+         "flex-wrap" => (Self::Wrap, &["nowrap", "wrap", "wrap-reverse"]),
          _ => return None,
       };
       let at = match parts {
@@ -117,6 +125,17 @@ pub enum Overflow {
    Visible,
    Clip,
    Hidden,
+}
+
+impl Overflow {
+   fn read(word: &str) -> Result<Self, String> {
+      match word {
+         "visible" => Ok(Self::Visible),
+         "clip" => Ok(Self::Clip),
+         "hidden" => Ok(Self::Hidden),
+         _ => Err("overflow is visible, clip or hidden".to_owned()),
+      }
+   }
 }
 
 /// A rule's block: what always holds, or the look under the pointer.
@@ -190,6 +209,9 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
    if let Some(flex) = Flex::read(name, &parts) {
       return flex.map(|prop| vec![prop]);
    }
+   if let Some(props) = axes(name, &parts) {
+      return props;
+   }
    let prop = match name {
       "background" | "background-color" => Prop::Background(color(one()?)?),
       "background-tint" => Prop::BackgroundTint(color(one()?)?),
@@ -210,6 +232,8 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       "opacity" => Prop::Opacity(number("", 0.0, 1.0)?),
       "gap" if one()? == "auto" => return Err("gap cannot be auto".to_owned()),
       "gap" => Prop::Gap(len(one()?)?),
+      "flex-grow" => Prop::FlexGrow(number("", 0.0, 1000.0)?),
+      "flex-shrink" => Prop::FlexShrink(number("", 0.0, 1000.0)?),
       "width" => Prop::Size(Sizes::Size, Axis::Width, len(one()?)?),
       "height" => Prop::Size(Sizes::Size, Axis::Height, len(one()?)?),
       "min-width" => Prop::Size(Sizes::Min, Axis::Width, len(one()?)?),
@@ -225,14 +249,7 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       },
       "display" if one()? == "none" => Prop::Hidden,
       "display" => return Err("display is none: an element is flex or block as Discord made it".into()),
-      "overflow" => {
-         match one()? {
-            "visible" => Prop::Overflow(Overflow::Visible),
-            "clip" => Prop::Overflow(Overflow::Clip),
-            "hidden" => Prop::Overflow(Overflow::Hidden),
-            _ => return Err("overflow is visible, clip or hidden".to_owned()),
-         }
-      },
+      "overflow" => Prop::Overflow(Overflow::read(one()?)?),
       "font-size" => Prop::FontSize(Len::Px(number("px", 1.0, 1000.0)?)),
       "line-height" => Prop::LineHeight(Len::Px(number("px", 1.0, 1000.0)?)),
       "font-weight" => Prop::FontWeight(number("", 1.0, 1000.0)?),
@@ -255,6 +272,31 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
+}
+
+/// `gap` and `overflow` given an axis each, and their one-axis forms: `gap`'s
+/// rows then columns, `overflow`'s x then y.
+fn axes(name: &str, parts: &[&str]) -> Option<Result<Vec<Prop>, String>> {
+   let gap = |axis, text: &str| match Len::parse(text)? {
+      Len::Auto => Err(format!("{name} cannot be auto")),
+      len => Ok(Prop::AxisGap(axis, len)),
+   };
+   let overflow = |axis, text: &str| Overflow::read(text).map(|value| Prop::AxisOverflow(axis, value));
+   let read = |one: &dyn Fn(Axis, &str) -> Result<Prop, String>, axes: &[Axis]| {
+      if parts.len() != axes.len() {
+         return Err(format!("{name} takes one value"));
+      }
+      axes.iter().zip(parts).map(|(&axis, text)| one(axis, text)).collect()
+   };
+   Some(match name {
+      "gap" if parts.len() == 2 => read(&gap, &[Axis::Height, Axis::Width]),
+      "row-gap" => read(&gap, &[Axis::Height]),
+      "column-gap" => read(&gap, &[Axis::Width]),
+      "overflow" if parts.len() == 2 => read(&overflow, &[Axis::Width, Axis::Height]),
+      "overflow-x" => read(&overflow, &[Axis::Width]),
+      "overflow-y" => read(&overflow, &[Axis::Height]),
+      _ => return None,
+   })
 }
 
 /// What is between the quotes of `text`, which holds no other of that quote.
@@ -363,6 +405,7 @@ impl Edges {
 /// do anything. The loader leaves out the rest.
 pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    use Prop::{
+      AxisGap,
       Background,
       BackgroundTint,
       BorderColor,
@@ -394,6 +437,7 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
             Edge(Edges::Padding | Edges::Margin | Edges::Inset, ..)
                | Size(..)
                | Gap(_)
+               | AxisGap(..)
                | Position(_)
                | Hidden
          )
@@ -462,6 +506,14 @@ mod tests {
       assert_eq!(sides("padding-inline-start", "4px"), [(3, 4.0)]);
       assert_eq!(sides("inset-block-end", "0"), [(2, 0.0)]);
       assert_eq!(sides("border-inline-end-width", "1px"), [(1, 1.0)]);
+      assert_eq!(declaration("gap", "4px 8px").expect("gap"), vec![
+         Prop::AxisGap(Axis::Height, px(4.0)),
+         Prop::AxisGap(Axis::Width, px(8.0)),
+      ]);
+      assert_eq!(declaration("overflow", "hidden visible").expect("overflow"), vec![
+         Prop::AxisOverflow(Axis::Width, Overflow::Hidden),
+         Prop::AxisOverflow(Axis::Height, Overflow::Visible),
+      ]);
    }
 
    #[test]
@@ -471,6 +523,11 @@ mod tests {
          ("border-radius", "50%", "border-radius cannot be"),
          ("padding", "auto", "padding cannot be"),
          ("gap", "auto", "gap cannot be"),
+         ("row-gap", "auto", "row-gap cannot be"),
+         ("gap", "1px 2px 3px", "gap takes one value"),
+         ("flex-grow", "-1", "0 to 1000"),
+         ("flex-wrap", "balance", "flex-wrap is one of"),
+         ("overflow", "scroll", "visible, clip or hidden"),
          ("border", "1px dashed #333", "solid"),
          ("opacity", "1px", "0 to 1"),
          ("font-weight", "500px", "1 to 1000"),
@@ -507,11 +564,15 @@ mod tests {
          ('d', "display", "none"),
          ('f', "font-size", "12px"),
          ('t', "content", "\"x\""),
+         ('G', "flex-grow", "1"),
+         ('W', "flex-wrap", "wrap"),
+         ('R', "row-gap", "1px"),
+         ('X', "overflow-x", "hidden"),
       ];
       for (target, set, hover) in [
-         (Target::Div, "bTckwrpmigsnoaxvd", "bTckwrpmigsnoaxvd"),
+         (Target::Div, "bTckwrpmigsnoaxvdGWRX", "bTckwrpmigsnoaxvdGWRX"),
          (Target::Svg, "csod", ""),
-         (Target::Node, "pmigsnad", ""),
+         (Target::Node, "pmigsnadR", ""),
          (Target::Text, "c", ""),
          (Target::Icon, "c", ""),
          (Target::Image, "r", ""),
