@@ -94,6 +94,26 @@ fn developer_card(b: &Builder) -> RawDiv {
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());
+   let (title, place) = if cfg!(target_os = "macos") {
+      ("Menu Bar Icon", "menu bar")
+   } else {
+      ("Tray Icon", "system tray")
+   };
+   dev_card = b.push_div(
+      dev_card,
+      b.switch_row(
+         "sunbird-tray-icon",
+         title,
+         Some(&format!(
+            "Show Sunbird's menu in the {place}. Without it, use these settings, or {} for \
+             DevTools.",
+            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+         )),
+         crate::config::load().tray_icon,
+         Action::SetTrayIcon,
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
    let (desc, button, action) = if crate::safe_mode::reason().is_some() {
       (
          "Plugins are off for this start. Restart to load them again.",

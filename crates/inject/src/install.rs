@@ -56,8 +56,9 @@ const TRIES: u32 = 3;
 
 /// A build the picker offers.
 pub struct Build {
-   pub package: Package,
-   pub source:  Source,
+   pub package:     Package,
+   pub source:      Source,
+   pub unsupported: bool,
 }
 
 /// Why a build is offered.
@@ -107,11 +108,8 @@ impl Progress {
 /// the newest on each of Discord's channels whose version isn't listed yet.
 /// Only Discord's own packages for this computer with a SHA-256 are listed.
 pub fn builds(pins: Option<&str>, platform: &str) -> Vec<Build> {
-   let (pinned, latest) = thread::scope(|scope| {
-      let pinned = scope.spawn(|| {
-         let pins = crate::http::text(pins?, Duration::from_secs(10)).ok()?;
-         crate::loaders::pin(&pins, platform)
-      });
+   let (pins, latest) = thread::scope(|scope| {
+      let pinned = scope.spawn(|| crate::http::text(pins?, Duration::from_secs(10)).ok());
       let latest = CHANNELS.map(|channel| {
          scope.spawn(move || {
             let url = format!(
@@ -125,7 +123,9 @@ pub fn builds(pins: Option<&str>, platform: &str) -> Vec<Build> {
          latest.map(|latest| latest.join().ok().flatten()),
       )
    });
-   let found = pinned
+   let found = pins
+      .as_deref()
+      .and_then(|pins| crate::loaders::pin(pins, platform))
       .map(|package| (package, Source::Pinned))
       .into_iter()
       .chain(
@@ -141,7 +141,14 @@ pub fn builds(pins: Option<&str>, platform: &str) -> Vec<Build> {
             .iter()
             .any(|build| build.package.version == package.version)
       {
-         builds.push(Build { package, source });
+         let unsupported = pins
+            .as_deref()
+            .is_some_and(|pins| crate::loaders::unsupported(pins, platform, &package.version));
+         builds.push(Build {
+            package,
+            source,
+            unsupported,
+         });
       }
    }
    builds
@@ -149,7 +156,7 @@ pub fn builds(pins: Option<&str>, platform: &str) -> Vec<Build> {
 
 /// Whether `package` is Discord's own, for this computer, with a SHA-256 to
 /// check it by.
-fn usable(package: &Package) -> bool {
+pub fn usable(package: &Package) -> bool {
    crate::distro::allowed_url(&package.url)
       && package.url.contains(&format!("/win/{ARCH}/"))
       && package.sha256.len() == 64

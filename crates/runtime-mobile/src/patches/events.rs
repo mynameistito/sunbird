@@ -33,6 +33,7 @@ use crate::{
          message_id,
       },
       commands,
+      double_tap,
       mentions,
       number,
       patches,
@@ -61,6 +62,10 @@ pub fn remove_event_hook(id: u64) {
 /// Injects a raw view event (`phoenix.ui.dispatch`) straight to Phoenix's Rust
 /// guest.
 pub fn dispatch_event(node: i32, event: Key, payload: &Value) -> bool {
+   // Settings controls commit user preferences. Only the host may drive them.
+   if (crate::settings::FIRST_ID..FIRST_ID).contains(&node) {
+      return false;
+   }
    let frame = encode_view_event(node, event, payload);
    patches().resent.push(frame.clone());
    if !bridge::inject(&frame) {
@@ -167,8 +172,7 @@ impl Patches {
          queue(Job::Leave { pager, index });
       }
       self.hold_before_menu(node, event, payload);
-      if !self.event_hooks.is_empty()
-         && self.event_hooks.iter().any(|hook| hook.event == event)
+      if (double_tap::clicks(event) || self.event_hooks.iter().any(|hook| hook.event == event))
          && self.hook_view(node, event, payload, &raw)
       {
          return true;
@@ -247,15 +251,24 @@ impl Patches {
       });
    }
 
+   /// Hands `event` to the worker for the hooks on it, and for the wasm
+   /// plugins that take clicks on messages when it is a tap on a message's
+   /// row. Returns whether it is kept from Discord until they answer.
    fn hook_view(&self, node: i32, event: Key, payload: &Value, raw: &[u8]) -> bool {
-      let intercept = self
-         .event_hooks
-         .iter()
-         .any(|hook| hook.event == event && hook.intercept);
+      let hooked = self.event_hooks.iter().any(|hook| hook.event == event);
       let message_id = payload
          .field(Prop::INDEX.key())
          .and_then(Value::as_i32)
          .and_then(|index| self.row_message(node, index));
+      let clicked = double_tap::clicks(event) && message_id.is_some();
+      if !hooked && !clicked {
+         return false;
+      }
+      let intercept = clicked
+         || self
+            .event_hooks
+            .iter()
+            .any(|hook| hook.event == event && hook.intercept);
       let aid = self.mirror.accessibility_id(node).map(str::to_owned);
       queue(Job::ViewEvent {
          node,

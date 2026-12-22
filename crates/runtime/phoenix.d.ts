@@ -1468,11 +1468,13 @@ declare namespace Phoenix {
   /// menu can read either. Unlike `UiContext.channelId`, a channel menu's
   /// `channelId` is the channel that was right clicked, not the open one.
   interface MenuContext {
-    target: "user" | "channel" | "guild";
+    target: "user" | "channel" | "guild" | "folder" | "status";
     id: string;
     userId?: string;
     channelId?: string;
     guildId?: string;
+    /// The folder's id from the user's `guild_folders` settings.
+    folderId?: string;
     /// The signed-in user's snowflake id, when available from Phoenix's cache.
     currentUserId: string | null;
   }
@@ -1973,10 +1975,12 @@ declare namespace Phoenix {
     }): Remover;
     /// A row in the context menu on a person (the member list, a message's
     /// author, a voice channel, a DM), on a channel in the channel list, or on
-    /// a server in the server list, under Discord's own rows. The menu closes
-    /// on press. Desktop only.
+    /// a server or a server folder in the server list, under Discord's own
+    /// rows, or under the statuses in the menu where you set your status
+    /// (`status`, on your own id). The menu closes on press. Desktop only. A
+    /// runtime from before `"folder"` or `"status"` throws on it.
     addMenuAction?(options: {
-      target: "user" | "channel" | "guild";
+      target: MenuContext["target"];
       label: string;
       icon?: Icon;
       danger?: boolean;
@@ -1989,7 +1993,7 @@ declare namespace Phoenix {
       visible?(ctx: MenuContext): boolean | Promise<boolean>;
       /// Required unless `children` is given.
       onPress?(ctx: MenuContext): void;
-      /// Makes the row a submenu of these.
+      /// Makes the row a submenu. Folder menus show the children inline.
       children?: {
         label: string;
         icon?: Icon;
@@ -2217,6 +2221,9 @@ declare namespace Phoenix {
     addSettingsEntry?(options: { label: string; icon?: Icon; onPress(): void }): Remover;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
+    /// Last measured window size in floating-panel points, or null if unavailable.
+    /// On Linux the measurement updates on pointer movement. Desktop only.
+    windowSize?(): { width: number; height: number } | null;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
     /// anything else. Links off Discord need `http`. Desktop only for now.
     openUrl?(url: string): void;

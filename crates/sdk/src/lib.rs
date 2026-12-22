@@ -175,6 +175,10 @@ names! {
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
+      /// A middle click scrolls the box under it toward the pointer, faster the further the
+      /// pointer goes, until the next click, or until the button is let go after a drag.
+      /// x86-64 and macOS.
+      MiddleClickAutoscroll = "middle-click-autoscroll",
       /// The compositor draws the window's titlebar and frame, and Discord drops its own window
       /// buttons. Applies to windows opened after it is taken, so from the next start. Linux only.
       NativeTitlebar = "native-titlebar",
@@ -343,6 +347,14 @@ names! {
       MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A small mark on a message, like an icon that tells its state. Desktop draws it after
+      /// the author's name, and on a message that shows no name beside its text while the
+      /// pointer is over the message, so it takes no line: three icons fit there, and any past
+      /// them are left out. Where a row cannot tell the pointer is over it, as on arm64, such a
+      /// message's mark takes a line under the content instead.
+      /// Phones draw it after the timestamp, and on a message that shows none beside its text.
+      /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageMark = "message-mark",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
       /// tint mixes into the text's own color with its alpha as the share, and the author's name
       /// keeps its color.
@@ -375,6 +387,12 @@ names! {
       /// Pieces are not drawn: answering at all draws them in gray, each in color while the
       /// pointer is on it. Hosts from before it refuse it as `not-found-in-this-build`.
       MessageMedia = "message-media",
+      /// The character count under the message box, on Desktop x86-64. The id is
+      /// `limit << 32 | length`, in characters. While a plugin decorates it, the count shows
+      /// for any text within the limit, and the first piece's text (up to 19 bytes) stands in
+      /// for the characters left. Over the limit Discord's own count stays. Hosts from before it
+      /// refuse it as `not-found-in-this-build`.
+      ComposerCount = "composer-count",
    }
 }
 

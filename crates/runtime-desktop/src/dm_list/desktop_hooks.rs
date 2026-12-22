@@ -40,9 +40,11 @@ use super::{
    VirtualRow,
    build_virtual_rows,
    invalidate_dms,
+   keybind_ids,
    state_lock,
 };
 use crate::{
+   composer::input,
    double_click::{
       BUTTON,
       LEFT,
@@ -91,6 +93,7 @@ static ORIG_RENDER_ITEM: OnceLock<RenderItemFn> = OnceLock::new();
 static ORIG_SYNC_LIST: OnceLock<SyncListFn> = OnceLock::new();
 static ORIG_ROW_HEIGHT: OnceLock<RowHeightFn> = OnceLock::new();
 static ORIG_IDS: OnceLock<IdsFn> = OnceLock::new();
+static KEYBIND_RETURN: OnceLock<usize> = OnceLock::new();
 static MOVES: OnceLock<MouseMove> = OnceLock::new();
 
 #[derive(Default)]
@@ -175,6 +178,7 @@ thread_local! {
    /// layout change only rebuilds the snapshot on a pass's first read.
    static PASS_START: Cell<bool> = const { Cell::new(false) };
    static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default());
+   static KEYBIND_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 struct RewriteGuard;
@@ -231,11 +235,25 @@ unsafe fn ids_detour(channels: *mut c_void, app: *mut c_void, returns_to: usize)
    // SAFETY: `orig` is the trampoline of `private_channel_ids`, called with the
    // arguments Discord passed it.
    let raw = unsafe { orig(channels, app) };
-   if REWRITE_DEPTH.get() == 0 || returns_to == info.prefetch_return {
+   let keybind = KEYBIND_RETURN.get() == Some(&returns_to) && input::tracks_channel();
+   if !keybind && (REWRITE_DEPTH.get() == 0 || returns_to == info.prefetch_return) {
       return raw;
    }
    // SAFETY: Discord's own slice, live while the caller borrows `channels`.
    let raw_ids = unsafe { &*raw };
+   if keybind {
+      let state = state_lock();
+      let Some(layout) = &state.layout else {
+         return raw;
+      };
+      let ids = keybind_ids(raw_ids, layout, input::drawn_channel());
+      drop(state);
+      // Discord copies the ids into its own list as soon as this returns.
+      return KEYBIND_IDS.with_borrow_mut(|held| {
+         *held = ids;
+         ptr::from_ref(held.as_slice())
+      });
+   }
    let pass_start = PASS_START.replace(false);
    let state = state_lock();
    let Some(layout) = &state.layout else {
@@ -334,6 +352,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   match crate::located::DM_KEYBIND_RETURN.get(ix) {
+      Ok(returns_to) => {
+         let _ = KEYBIND_RETURN.set(returns_to);
+      },
+      Err(err) => log::warn!("desktop dm_list: {err}; keybinds keep Discord's DM order"),
+   }
    // SAFETY: runs from `prepare` before Discord UI threads start.
    if unsafe { install_hooks(image, found) }.is_some() {
       // Only x86 builds have a mouse-move locator for dragging rows.

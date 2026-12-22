@@ -1,5 +1,6 @@
-//! Double taps on message rows for wasm plugins. The gesture a plugin picks
-//! runs as its row in the long-press sheet, which opens hidden.
+//! Taps on message rows for wasm plugins. A double tap's gesture runs as its
+//! row in the long-press sheet, which opens hidden. A single tap is a click
+//! on the message, which Discord gets when no plugin takes it.
 
 use std::{
    sync::{
@@ -27,6 +28,7 @@ use phoenix_wire::{
 };
 
 use crate::patches::{
+   ACTIVE,
    events,
    nodes::{
       self,
@@ -46,9 +48,31 @@ const SHEET: &str = "message.actions.root";
 /// How long the hidden sheet waits for its row to be pressed.
 const WINDOW: Duration = Duration::from_secs(2);
 
+/// A tap on a row of a list, which the chat's list tells of already.
+const ROW_PRESS: Key = prop!("rowPress").key();
+
 static ON: AtomicBool = AtomicBool::new(false);
+static CLICKS: AtomicBool = AtomicBool::new(false);
 static LIST_PATCH: Mutex<Option<u64>> = Mutex::new(None);
 static PENDING: Mutex<Option<(Gesture, Instant)>> = Mutex::new(None);
+
+/// Turns clicks on messages on or off.
+pub fn set_clicks(on: bool) {
+   if on {
+      ACTIVE.store(true, Ordering::Release);
+   }
+   CLICKS.store(on, Ordering::Release);
+}
+
+/// Whether `event` may be a click on a message that a wasm plugin takes.
+pub fn clicks(event: Key) -> bool {
+   event == ROW_PRESS && CLICKS.load(Ordering::Acquire)
+}
+
+/// Whether a wasm plugin took the tap `event` on the row of `message`.
+pub fn clicked(event: Key, message: &str) -> bool {
+   clicks(event) && phoenix_runtime::wasm_message_click(message)
+}
 
 pub fn set(on: bool) {
    ON.store(on, Ordering::Release);

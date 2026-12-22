@@ -105,8 +105,6 @@ const OVERFLOW_SCROLL: u8 = 3;
 /// How long the column asks for frames after its folders change, so the
 /// drawer's 150 ms open transitions run to the end.
 const SETTLE_MS: u64 = 600;
-/// `Length`'s tag for pixels, in the low word of an `Option<Length>`.
-const PIXELS: u64 = 0;
 
 static FOLDERS: OnceLock<Folders> = OnceLock::new();
 static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
@@ -430,10 +428,13 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
    }
 }
 
-/// Whether the sidebar publishes its width past the column: it is drawn, and
-/// the channel list's rows get their own width back.
-pub fn spans() -> bool {
-   SPANS.load(Ordering::Acquire) && shown()
+/// The width the sidebar can include when the channel list can subtract it.
+pub fn published_width() -> f32 {
+   if SPANS.load(Ordering::Acquire) {
+      width()
+   } else {
+      0.0
+   }
 }
 
 /// Whether the column can be drawn on this build.
@@ -449,10 +450,8 @@ pub fn ready_for_row() -> bool {
       && SPANS.load(Ordering::Acquire)
 }
 
-/// Whether the last render drew the column, which the sidebar's published
-/// width then covers.
-pub fn shown() -> bool {
-   SHOWN.load(Ordering::Acquire) != 0
+fn width() -> f32 {
+   f32::from_bits(SHOWN.load(Ordering::Acquire))
 }
 
 /// Whether the column takes the open folders: a plugin holds the tweak, and
@@ -710,19 +709,22 @@ fn build(
       background = s.read::<[u8; 0x48]>(s.at.background);
       s.float(s.at.flex_shrink, 0.0);
    });
-   let px = match width {
-      Some(width) if width & 0xFFFF_FFFF == PIXELS => f32::from_bits((width >> 32) as u32),
-      _ => 0.0,
-   };
-   if !px.is_finite() || px <= 0.0 {
+   let Some(px) = width
+      .and_then(crate::rail_row::pixels)
+      .filter(|&px| px > 0.0)
+   else {
       static WARNED: AtomicBool = AtomicBool::new(false);
       if !WARNED.swap(true, Ordering::Relaxed) {
          log::warn!("folder column: the rail's width is no pixel length, no column");
       }
       return None;
-   }
+   };
+   // The rail and the folder each pad both sides. Share the middle padding.
+   let shared = px * crate::rail_row::SIDE;
+   let extra = px - shared;
    let mut column = v_stack(GAP_PX)?;
    style_div(&mut column, |s| {
+      s.length(s.at.margin[3], gpui_px(-shared));
       s.length(s.at.size[0], gpui_px(px));
       s.length(s.at.size[1], W_FULL);
       s.float(s.at.flex_shrink, 0.0);
@@ -752,7 +754,7 @@ fn build(
    }
    let mut row = gpui::flex(gpui::raw_div()?)?;
    style_div(&mut row, |s| {
-      s.length(s.at.size[0], gpui_px(px * 2.0));
+      s.length(s.at.size[0], gpui_px(px + extra));
       if let Some(height) = height {
          s.length(s.at.size[1], height);
       }
@@ -761,27 +763,29 @@ fn build(
    // SAFETY: the row is a `Div` of the same `size` bytes, which takes the
    // rail's place in the render's return slot.
    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
-   Some(px)
+   Some(extra)
 }
 
-/// Widens the box `style` lays a view out in by the column.
-fn widen(style: *mut u8) {
-   let px = f32::from_bits(SHOWN.load(Ordering::Acquire));
+/// The channel list pushes the user panel right by the column's width.
+/// Move it back as it widens so its right edge stays over the channel list.
+fn widen(style: *mut u8, panel: bool) {
+   let px = width();
    if px <= 0.0 || style.is_null() {
       return;
    }
-   let Some(field) = gpui::layout().map(|layout| layout.style.size[0]) else {
+   let Some(layout) = gpui::layout() else {
       return;
    };
-   // SAFETY: the workspace hands the box its live `StyleRefinement`, which
-   // the width field lies in.
-   unsafe {
-      let width = style.add(field).cast::<[u8; 8]>();
-      let value = u64::from_ne_bytes(width.read());
-      if value & 0xFFFF_FFFF == PIXELS {
-         let wide = f32::from_bits((value >> 32) as u32) + px;
-         width.write(gpui_px(wide).to_ne_bytes());
+   // SAFETY: the workspace passes the box its live `StyleRefinement`.
+   let style = unsafe { gpui::Style::at(style, &layout.style) };
+   let shift = |field, delta| {
+      if let Some(value) = style.read::<u64>(field).and_then(crate::rail_row::pixels) {
+         style.length(field, gpui_px(value + delta));
       }
+   };
+   shift(style.at.size[0], px);
+   if panel {
+      shift(style.at.inset[3], -px);
    }
 }
 
@@ -794,8 +798,9 @@ unsafe extern "C" fn rail_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place(style);
+   widen(style, false);
    // SAFETY: forwards the call's own arguments.
-   unsafe { box_call(out, view, style, cached) }
+   unsafe { BOXED.wait()(out, view, style, cached) }
 }
 
 /// Hooked on the panel's call to the box function.
@@ -807,17 +812,9 @@ unsafe extern "C" fn panel_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place_panel(style);
+   widen(style, true);
    // SAFETY: forwards the call's own arguments.
-   unsafe { box_call(out, view, style, cached) }
-}
-
-/// Boxes `view`, widened by the column.
-#[cfg(not(arm64_desktop))]
-unsafe fn box_call(out: *mut u8, view: *const u8, style: *mut u8, cached: usize) -> *mut u8 {
-   let boxed = *BOXED.wait();
-   widen(style);
-   // SAFETY: forwards the call's own arguments.
-   unsafe { boxed(out, view, style, cached) }
+   unsafe { BOXED.wait()(out, view, style, cached) }
 }
 
 #[cfg(arm64_desktop)]
@@ -831,10 +828,10 @@ unsafe extern "C" fn box_detour(
    let boxed = *BOXED.wait();
    if ret == RAIL_RETURN.load(Ordering::Acquire) {
       crate::rail_row::place(style);
-      widen(style);
+      widen(style, false);
    } else if ret == PANEL_RETURN.load(Ordering::Acquire) {
       crate::rail_row::place_panel(style);
-      widen(style);
+      widen(style, true);
    }
    // SAFETY: forwards the call's own arguments.
    unsafe { boxed(out, view, style, cached) }

@@ -191,16 +191,13 @@ impl Settings {
          .screen
          .iter()
          .flat_map(|screen| &screen.stack)
-         .flat_map(|page| page.slots.iter().copied())
+         .flat_map(|page| page.slots.iter().cloned())
    }
 
-   pub fn field(&self, node: i32) -> Option<Field> {
-      self.slots().find_map(|(id, slot)| {
-         match slot {
-            Slot::Input(field) if id == node => Some(field),
-            _ => None,
-         }
-      })
+   pub fn slot(&self, node: i32) -> Option<Slot> {
+      self
+         .slots()
+         .find_map(|(id, slot)| (id == node).then_some(slot))
    }
 
    /// Fills every open console's log box with the current lines.
@@ -311,6 +308,7 @@ impl Settings {
             | Press::ExportList
             | Press::ImportList
             | Press::PickTheme
+            | Press::PickIcon
             | Press::OpenSite
             | Press::Measure
             | Press::CheckUpdates
@@ -330,12 +328,14 @@ impl Settings {
             | Press::ThemeParam(..),
          )
          | Job::Picked(_)
-         | Job::PickedTheme(_) => self.rerender_all(None),
-         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl))) => {
+         | Job::PickedTheme(_)
+         | Job::PickedIcon(_) => self.rerender_all(None),
+         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl | Field::IconUrl))) => {
             let mut ops = self.clear_ops(field);
             ops.extend(self.rerender_all(None));
             ops
          },
+         Job::Press(Press::OpenIconPack(index)) => self.open_page(PageKind::IconPack(index)),
          Job::Press(Press::OpenThemes) => {
             self.theme_status = None;
             self.open_page(PageKind::Themes)
@@ -365,10 +365,12 @@ impl Settings {
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
             | Press::ToggleTheme(_)
+            | Press::SelectIconPack(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
+         Job::Radius(file, slider, percent) => self.radius_ops(&file, slider, percent),
          Job::Press(Press::Back) => self.close_top(),
-         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
+         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_) | Press::DeleteIconPack(_)) => {
             let mut ops = self.close_top();
             ops.extend(self.rerender_all(None));
             ops
@@ -388,6 +390,18 @@ impl Settings {
       }
    }
 
+   fn radius_ops(&mut self, file: &str, slider: i32, percent: Option<u16>) -> Vec<Op> {
+      let mut ops = Vec::new();
+      if let Some(screen) = &mut self.screen {
+         for page in &mut screen.stack {
+            if matches!(page.kind, PageKind::Theme(_)) {
+               themes::update_radius(&mut page.trees, file, slider, percent, &mut ops);
+            }
+         }
+      }
+      ops
+   }
+
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {
       match kind {
          PageKind::Main => ("General".to_owned(), main_sections(&self.plugins)),
@@ -395,6 +409,7 @@ impl Settings {
          PageKind::Import(page) => {
             let status = match page {
                Import::Theme => &self.theme_status,
+               Import::Icons => &None,
                Import::Plugin | Import::Repositories => &self.install_status,
             };
             (page.title().to_owned(), page.sections(status.as_ref()))
@@ -426,6 +441,7 @@ impl Settings {
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
          },
+         PageKind::IconPack(index) => themes::icon_pack_page(index),
          PageKind::Themes => {
             (
                "Themes".to_owned(),

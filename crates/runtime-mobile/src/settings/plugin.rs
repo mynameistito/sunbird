@@ -42,7 +42,7 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
          subtitle.as_deref(),
          plugin.state.is_on(),
          Press::Toggle(index),
-         Press::Toggle(index),
+         None,
       )
    } else {
       value_row("Enabled", "Unsupported")
@@ -123,7 +123,7 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
                description,
                *on,
                press,
-               press,
+               None,
             ));
          },
          Control::Button => {

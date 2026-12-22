@@ -756,7 +756,7 @@ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
 static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set while one mouse press is dispatched if it landed on the modal card.
 static PRESS_IN_CARD: AtomicBool = AtomicBool::new(false);
-static WINDOW_VAL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static FORCE_UPDATE: OnceLock<phoenix_sigs::locate::gpui::ForceUpdate> = OnceLock::new();
 
 // Discord's `modal-layer-card` spring parameters (open underdamped, close overdamped).
 const MODAL_SCALE_FROM: f32 = 0.90;
@@ -1300,7 +1300,7 @@ static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
 static FREE_FIELDS: LazyLock<Mutex<Vec<(bool, RawEntity)>>> =
    LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Text box and slider keys freed since the frame began, which draw nothing
+/// Page control keys freed since the frame began, which draw nothing
 /// until the next one: a frame holding an older copy of the page would
 /// otherwise bring a freed box back with nothing left to free it. Taken
 /// after the [`PAGE_FIELDS`] and [`PAGE_SLIDERS`] locks.
@@ -1534,39 +1534,29 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
-/// Hands page `page`'s slider states and scroll handles to the sliders and
-/// scrolling boxes drawn next.
+/// Recycles page control states and scroll handles after the last frame.
 pub fn recycle_sliders(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
    crate::scrolling::recycle(&prefix);
-   let mut sliders = PAGE_SLIDERS.lock().unwrap_or_else(PoisonError::into_inner);
-   let PageSliders { live, free } = &mut *sliders;
-   live.retain(|id, slider| {
-      let open = !id.starts_with(&prefix);
-      if !open {
-         free.push(slider.entity);
-      }
-      open
-   });
-   drop(sliders);
+   retire_sliders(page, None);
 }
 
-/// Hands back the slider states of page `page` whose nodes the tree an update
-/// put in its place no longer draws as sliders, every one without a tree. A
-/// frame still drawing the old tree takes one back and the next update
-/// returns it again.
+/// Retires slider and picker entities missing from the updated page.
 pub fn retire_sliders(page: u64, tree: Option<&PageNode>) {
-   fn sliders(node: &PageNode, keys: &mut HashSet<u32>) {
-      if matches!(node.kind, PageKind::Slider { .. }) {
+   fn controls(node: &PageNode, keys: &mut HashSet<u32>) {
+      if matches!(
+         node.kind,
+         PageKind::Slider { .. } | PageKind::ColorPicker { .. } | PageKind::ColorSwatches { .. }
+      ) {
          keys.insert(node.key);
       }
       for child in &node.children {
-         sliders(child, keys);
+         controls(child, keys);
       }
    }
    let mut kept = HashSet::new();
    if let Some(tree) = tree {
-      sliders(tree, &mut kept);
+      controls(tree, &mut kept);
    }
    let prefix = format!("sunbird-tree-{page}-");
    let mut held = PAGE_SLIDERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1582,6 +1572,59 @@ pub fn retire_sliders(page: u64, tree: Option<&PageNode>) {
       !gone
    });
    drop(held);
+   let mut pickers = PICKERS.lock().unwrap_or_else(PoisonError::into_inner);
+   let Pickers { live, free } = &mut *pickers;
+   live.retain(|&(owner, key), picker| {
+      let keep = owner != page || kept.contains(&key);
+      if !keep {
+         free.push(picker.entity);
+      }
+      keep
+   });
+   drop(pickers);
+}
+
+#[derive(Default)]
+struct Pickers {
+   live: HashMap<(u64, u32), Picker>,
+   free: Vec<RawEntity>,
+}
+
+static PICKERS: LazyLock<Mutex<Pickers>> = LazyLock::new(Mutex::default);
+
+struct Picker {
+   entity:   RawEntity,
+   revision: u64,
+   seen:     u32,
+   action:   u64,
+   on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
+}
+
+impl Picker {
+   fn report(&mut self, node: u32, color: u32) {
+      if color == self.seen {
+         return;
+      }
+      let on_event = Arc::clone(&self.on_event);
+      let revision = self.revision;
+      let event = PageEvent::Picked { node, color, revision };
+      if queue_page_work(Box::new(move || on_event(event))).is_ok() {
+         self.seen = color;
+      }
+   }
+
+   fn id(&self, control: &str) -> String {
+      // GPUI interns the id for the life of the process. Reuse it with the entity.
+      format!(
+         "sunbird-{control}-{}-{}",
+         self.entity.id_lo, self.entity.id_hi
+      )
+   }
+
+   fn element(&self) -> Option<gpui::RawAnyElement> {
+      // SAFETY: the picker retains a live state entity and the builder clones it.
+      unsafe { gpui::hosted::color_picker(&self.id("picker"), (&raw const self.entity).cast()) }
+   }
 }
 
 type PageJob = Box<dyn FnOnce() + Send>;
@@ -1589,10 +1632,15 @@ type PageJob = Box<dyn FnOnce() + Send>;
 /// Runs page text box edits and presses on one thread in the order the frames
 /// saw them, so a page never rebuilds from two threads at once.
 pub fn page_work(job: impl FnOnce() + Send + 'static) {
-   static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
-   let worker = WORKER.get_or_init(|| {
+   let _ = queue_page_work(Box::new(job));
+}
+
+fn queue_page_work(job: PageJob) -> Result<(), PageJob> {
+   static WORKER: Mutex<Option<mpsc::Sender<PageJob>>> = Mutex::new(None);
+   let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+   if worker.is_none() {
       let (tx, rx) = mpsc::channel::<PageJob>();
-      std::thread::Builder::new()
+      *worker = std::thread::Builder::new()
          .name("sunbird-page-work".to_owned())
          .spawn(move || {
             while let Ok(job) = rx.recv() {
@@ -1603,10 +1651,22 @@ pub fn page_work(job: impl FnOnce() + Send + 'static) {
          })
          .inspect_err(|err| log::warn!("desktop modal: page worker: {err}"))
          .ok()
-         .map(|_| tx)
+         .map(|_| tx);
+   }
+   let Some(tx) = worker.as_ref() else {
+      return Err(job);
+   };
+   let result = tx.send(job).map_err(|err| {
+      *worker = None;
+      err.0
    });
-   if let Some(worker) = worker {
-      let _ = worker.send(Box::new(job));
+   drop(worker);
+   result
+}
+
+pub fn dismiss_page(job: impl FnOnce() + Send + 'static) {
+   if let Err(job) = queue_page_work(Box::new(job)) {
+      job();
    }
 }
 
@@ -2016,6 +2076,9 @@ pub fn drag_live() -> bool {
 static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_close_callback as *const c_void);
 static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_switch_callback as *const c_void);
 static MODAL_SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_select_callback as *const c_void);
+static SWATCH_PICK_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_pick_callback as *const c_void);
+static SWATCH_POPOUT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_popout_callback as *const c_void);
+static SWATCH_OPEN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_open_callback as *const c_void);
 static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *const c_void);
 
 // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
@@ -2383,6 +2446,47 @@ unsafe fn modal_switch_callback(
       }
    });
 }
+
+// The popout can live across many frames. Its handle belongs to the mounted
+// picker, unlike an ordinary modal action which expires on redraw.
+unsafe fn swatch_pick_callback(data: *const u64, rgb: u32, _window: *mut c_void, app: *mut c_void) {
+   // SAFETY: GPUI passes the data of the Rc<u64> attached to this swatch.
+   let id = unsafe { *data };
+   let mut picks = PICKERS.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some((&(_, key), picker)) = picks.live.iter_mut().find(|(_, p)| p.action == id) else {
+      return;
+   };
+   let color = rgb & 0xFF_FFFF;
+   // SAFETY: the click lends the live App owning this state on the UI thread.
+   let state = unsafe { field_ptr(app, &picker.entity) }.cast::<u8>();
+   if state.addr() > 1 && color != picker.seen
+      // SAFETY: the entity was found and the swatch is outside its picker update.
+      && unsafe { gpui::hosted::show_color(state, color) }
+   {
+      picker.report(key, color);
+   }
+   drop(picks);
+}
+
+unsafe fn swatch_popout_callback(
+   data: *const u64,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) -> gpui::RawAnyElement {
+   // SAFETY: the popout closure carries the swatch's Rc<u64>.
+   let id = unsafe { *data };
+   PICKERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .live
+      .values()
+      .find(|p| p.action == id)
+      .and_then(Picker::element)
+      .or_else(|| gpui::raw_div().and_then(gpui::div_any))
+      .expect("swatches require the installed GPUI symbols")
+}
+
+const fn swatch_open_callback(_: *const u64, _: u8, _: *mut c_void, _: *mut c_void) {}
 
 /// A native `Select`'s `on_change(&self, &value, window, app)`, its value
 /// the picked option's index.
@@ -3003,13 +3107,15 @@ fn edit_secret(page: u64, key: &str, action: SecretAction, app: *mut c_void) {
 fn close_active() {
    resolve_pending_choice();
    let mut guard = active_modal();
-   if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
-      && let Some(on_close) = take_on_close(*id)
-   {
-      page_work(move || on_close());
-   }
+   let on_close = match guard.active.as_ref() {
+      Some(ActiveModal::Page { id, .. }) => take_on_close(*id),
+      _ => None,
+   };
    let changed = guard.close(Instant::now());
    drop(guard);
+   if let Some(on_close) = on_close {
+      dismiss_page(move || on_close());
+   }
    clear_modal_selects();
    if changed {
       refresh_overlays();
@@ -3101,19 +3207,23 @@ pub fn refresh_overlays() {
 /// Forces every visible GPUI window in this process to re-render, from any
 /// thread.
 pub fn force_redraw() {
-   Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
+   Os::force_redraw(FORCE_UPDATE.get().copied());
 }
 
-/// Locates the field GPUI's window procedure checks a forced redraw's
-/// `wParam` against, which [`force_redraw`] posts.
+/// Locates the message GPUI's window procedure redraws for and the field it
+/// checks that message's `wParam` against, which [`force_redraw`] posts.
 #[cfg(windows)]
 pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("gpui::window_validation", || {
-      phoenix_sigs::locate::gpui::window_validation(ix)
+   match crate::located::get("gpui::force_update", || {
+      phoenix_sigs::locate::gpui::force_update(ix)
    }) {
-      Ok(offset) => {
-         WINDOW_VAL_OFFSET.store(offset, Ordering::Release);
-         log::info!("desktop redraw: window validation +{offset:#x}");
+      Ok(found) => {
+         let _ = FORCE_UPDATE.set(found);
+         log::info!(
+            "desktop redraw: message {:#x}, window validation +{:#x}",
+            found.message,
+            found.validation
+         );
       },
       Err(err) => log::warn!("desktop redraw: {err}, forced redraws do nothing"),
    }
@@ -3655,6 +3765,28 @@ unsafe fn new_field_entity(
    Some(ent)
 }
 
+/// The text of the editor `entity`, an `Entity<RichTextState>` no field of
+/// ours hosts, or `None` where `text_get` reads more of a field than its
+/// editor's id.
+///
+/// # Safety
+///
+/// On GPUI's thread with a live `app` that maps `entity` to a
+/// `RichTextState` nothing leases.
+pub unsafe fn editor_text(app: *mut c_void, entity: *const u8) -> Option<String> {
+   let tf = FIELD_SYM.get()?;
+   let at = tf.layout.editor_id?;
+   // SAFETY: an `Entity` opens with the two halves of its id.
+   let id = unsafe { entity.cast::<[u32; 2]>().read_unaligned() };
+   // A stand-in `FieldState` holding the one thing `text_get` reads of it.
+   let mut field = vec![0u32; at / 4 + 2];
+   field[at / 4..].copy_from_slice(&id);
+   // SAFETY: the locator checked that `text_get` reads only the id at `at`
+   // of its field, and the caller that `app` maps that id to an unleased
+   // `RichTextState`.
+   Some(unsafe { field_text(tf, field.as_ptr().cast(), app) })
+}
+
 unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String> {
    let tf = FIELD_SYM.get()?;
    // SAFETY: called on the GPUI main thread with a live `app`, and `entity`
@@ -3666,7 +3798,19 @@ unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String
    }
    // SAFETY: `field` is from `entity_map_get` on this live app, is used only
    // for this UI-thread call, is a live `FieldState`, and null/sentinel results
-   // were rejected; `text_get` writes an initialised `SharedString`.
+   // were rejected.
+   Some(unsafe { field_text(tf, field, app) })
+}
+
+/// What `text_get` reads through `field`.
+///
+/// # Safety
+///
+/// On GPUI's thread with a live `app`, and `field` a `FieldState`, or all of
+/// one `text_get` reads, whose editor `app` maps.
+unsafe fn field_text(tf: &TextFieldSymbols, field: *const c_void, app: *mut c_void) -> String {
+   // SAFETY: as the caller promises; `text_get` writes an initialised
+   // `SharedString`.
    let mut ss = MaybeUninit::<SharedString>::uninit();
    unsafe { (tf.text_get)(ss.as_mut_ptr(), field, app) };
    // SAFETY: `text_get` returned normally, so `ss` is initialised.
@@ -3676,11 +3820,11 @@ unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String
    // owned copy, so `result` does not borrow `ss`.
    let result = unsafe { decode_shared_string(&ss) };
 
-   // SAFETY: `read_field_text` owns `ss`, `ss` is not used afterward, and
+   // SAFETY: this owns `ss`, `ss` is not used afterward, and
    // `release_shared_string` is called once and consumes it.
    unsafe { release_shared_string(tf, ss) };
 
-   Some(result)
+   result
 }
 
 unsafe fn decode_shared_string(ss: &SharedString) -> String {
@@ -4410,7 +4554,7 @@ pub unsafe fn draw_page_body(
    app: *mut c_void,
 ) -> Option<RawDiv> {
    let _scope = scope_actions(page);
-   build_page_body(MODAL_SYM.get()?, spec, page, width, window, app)
+   build_page_body(MODAL_SYM.get()?, spec, page, width, window, app, true)
 }
 
 /// `root`'s nodes drawn outside a body, in a floating panel's header,
@@ -4437,6 +4581,7 @@ pub unsafe fn draw_page_nodes(
       window,
       app,
       compact: true,
+      interactive: true,
       listing: Listing::Off,
    }
    .build(root)
@@ -4455,6 +4600,7 @@ fn build_page_body(
    width: BodyWidth,
    window: *mut c_void,
    app: *mut c_void,
+   interactive: bool,
 ) -> Option<RawDiv> {
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
@@ -4752,6 +4898,7 @@ fn build_page_body(
                window,
                app,
                compact: false,
+               interactive,
                listing: Listing::Off,
             };
             if let Some(div) = tree.build(root) {
@@ -5071,7 +5218,8 @@ struct Tree<'a> {
    /// Drawn in a panel's header rather than a body, where Discord's own
    /// button is half again as tall as the line the collapse and close
    /// controls sit on: a button is drawn like those instead.
-   compact:  bool,
+   compact:     bool,
+   interactive: bool,
    /// Which part of a dialog the node is in, when that is laid out as one of
    /// Vencord's.
    listing:  Listing,
@@ -5482,21 +5630,21 @@ impl Tree<'_> {
             let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
                on_event(PageEvent::Toggled(key, on));
             })));
-            let mut checkbox = gpui::hosted::checkbox(
+            let checkbox = gpui::hosted::checkbox(
                &self.id(node),
                label,
                *checked,
                &raw const MODAL_SWITCH_VTBL,
                action,
             )?;
-            let mut row = gpui::h_row(0.0, false)?;
-            crate::floating_panels::leave_press_to_control(&mut row);
-            gpui::push_any(&mut row, &mut checkbox).then_some(row)
+            Self::control_row(checkbox, true)
          },
+         PageKind::ColorPicker { color, revision }
+         | PageKind::ColorSwatches {
+            color, revision, ..
+         } => self.picker(node, *color, *revision),
          PageKind::Badge { text, color } => {
-            let mut badge = gpui::hosted::badge(text, color.map(|rgb| rgb << 8 | 0xFF))?;
-            let mut row = gpui::h_row(0.0, false)?;
-            gpui::push_any(&mut row, &mut badge).then_some(row)
+            Self::control_row(gpui::hosted::badge(text, color.map(|rgb| rgb << 8 | 0xFF))?, false)
          },
          #[cfg(x86_desktop)]
          PageKind::HoverRow => self.hover_row(node),
@@ -5554,6 +5702,103 @@ impl Tree<'_> {
          },
          _ => None,
       }
+   }
+
+   fn picker(&self, node: &PageNode, color: u32, revision: u64) -> Option<RawDiv> {
+      let mut picks = PICKERS.lock().unwrap_or_else(PoisonError::into_inner);
+      let Pickers { live, free } = &mut *picks;
+      let at = (self.page, node.key);
+      let picker = match live.entry(at) {
+         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+         std::collections::hash_map::Entry::Vacant(entry) => {
+            if !self.interactive
+               || RETIRED
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .holds(&self.id(node))
+            {
+               return None;
+            }
+            let (entity, seen) = if let Some(entity) = free.pop() {
+               (entity, u32::MAX)
+            } else {
+               let mut out = MaybeUninit::<RawEntity>::uninit();
+               // SAFETY: the frame lends a live App and Window on GPUI's thread.
+               if !unsafe {
+                  gpui::hosted::new_color_picker_state(
+                     out.as_mut_ptr().cast(),
+                     self.app,
+                     self.window,
+                     color,
+                  )
+               } {
+                  return None;
+               }
+               // SAFETY: the constructor wrote the complete entity.
+               (unsafe { out.assume_init() }, color)
+            };
+            entry.insert(Picker {
+               entity,
+               seen,
+               revision,
+               action: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
+               on_event: Arc::clone(self.on_event),
+            })
+         },
+      };
+      if self.interactive {
+         // SAFETY: this frame's App owns the picker and the state is not leased.
+         let state = unsafe { field_ptr(self.app, &picker.entity) }.cast::<u8>();
+         if state.addr() <= 1 {
+            return None;
+         }
+         // SAFETY: the live state belongs to this picker and we are outside its own
+         // update.
+         unsafe {
+            let shown = gpui::hosted::shown_color(state)?;
+            if picker.revision != revision || picker.seen == u32::MAX {
+               if shown != color && !gpui::hosted::show_color(state, color) {
+                  return None;
+               }
+               if picker.revision != revision {
+                  picker.action = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+                  picker.revision = revision;
+               }
+               picker.seen = color;
+            } else {
+               picker.report(node.key, shown);
+            }
+         }
+      }
+      let element = if let PageKind::ColorSwatches {
+         default, presets, ..
+      } = &node.kind
+      {
+         gpui::hosted::color_swatches(
+            &picker.id("swatches"),
+            *default,
+            presets,
+            picker.seen,
+            &gpui::hosted::SwatchCalls {
+               on_change: &raw const SWATCH_PICK_VTBL,
+               popout:    &raw const SWATCH_POPOUT_VTBL,
+               on_open:   &raw const SWATCH_OPEN_VTBL,
+               action_id: picker.action,
+            },
+         )?
+      } else {
+         picker.element()?
+      };
+      drop(picks);
+      Self::control_row(element, true)
+   }
+
+   fn control_row(mut element: gpui::RawAnyElement, interactive: bool) -> Option<RawDiv> {
+      let mut row = gpui::h_row(0.0, false)?;
+      if interactive {
+         crate::floating_panels::leave_press_to_control(&mut row);
+      }
+      gpui::push_any(&mut row, &mut element).then_some(row)
    }
 
    /// Discord's `Slider` over a state entity kept per node: the plugin's
@@ -6514,6 +6759,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             BodyWidth::Fitted(PAGE_WIDTH),
             window,
             app,
+            interactive,
          );
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
@@ -6615,8 +6861,15 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             sections,
             frames: Vec::new(),
          };
-         let body =
-            build_page_body(msym, &spec, instance_id, BodyWidth::Fitted(PAGE_WIDTH), window, app);
+         let body = build_page_body(
+            msym,
+            &spec,
+            instance_id,
+            BodyWidth::Fitted(PAGE_WIDTH),
+            window,
+            app,
+            interactive,
+         );
          (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {

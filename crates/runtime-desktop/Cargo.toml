@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+base64             = { workspace = true }
 crc32fast          = { workspace = true }
 log                = { workspace = true }
 phoenix-hook       = { workspace = true }

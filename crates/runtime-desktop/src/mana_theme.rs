@@ -2399,14 +2399,10 @@ pub(crate) mod tests {
          ":root { --bg-primary: #10141e; --radius-scale: 1.2; }",
       )
       .expect("write base css");
-      save_config(
-         &tmp.join("themes.json"),
-         &ThemeConfig {
-            active:    Some("base.theme.css".to_owned()),
-            quick_css: String::new(),
-            settings:  std::collections::BTreeMap::new(),
-         },
-      )
+      save_config(&tmp.join("themes.json"), &ThemeConfig {
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
+      })
       .expect("save initial config");
 
       load_persisted(&tmp);
@@ -2448,9 +2444,8 @@ pub(crate) mod tests {
       )
       .expect("write base css");
       let config = ThemeConfig {
-         active:    Some("base.theme.css".to_owned()),
-         quick_css: String::new(),
-         settings:  std::collections::BTreeMap::new(),
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");
 

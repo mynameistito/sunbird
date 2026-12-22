@@ -88,6 +88,21 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   return map;
 };
 
+// The runtime reads one manifest field per leading comment line.
+const banner = (m: Phoenix.Manifest) => [
+  `description ${m.description}`,
+  `version ${m.version}`,
+  `author ${m.author}`,
+  m.platform && `platform ${[m.platform].flat().join(',')}`,
+  m.enabled === false && 'enabled false',
+  m.warning && `warning ${m.warning}`,
+  m.unlisted && 'unlisted',
+  m.minSunbird && `min-sunbird ${m.minSunbird}`,
+  m.minDiscord && `min-discord ${m.minDiscord}`,
+  m.restart && 'restart',
+  m.permissions?.length && `permissions ${m.permissions.join(' ')}`,
+].flatMap((field) => field ? [`// @${field.replace(/[\r\n\u2028\u2029]+/g, ' ')}`] : []).join('\n');
+
 const index: Listed[] = [];
 const wasm: string[] = [];
 // Each plugin's version, which crates/runtime/src/update.rs compares to decide whether it updates.
@@ -103,8 +118,10 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   if (manifest.unlisted && !dev) continue;
   const r = spawnSync(esbuild, [entry, '--bundle', '--format=iife', '--target=es2023', '--log-level=warning', `--banner:js=${banner(manifest)}`, `--outfile=${out}${name}.js`],
     { stdio: 'inherit' });
+  if (r.error) throw r.error;
   if (r.status !== 0) process.exit(r.status ?? 1);
   versions[name] = manifest.version;
+  if (manifest.minDiscord) minDiscord[name] = manifest.minDiscord;
   index.push({
     name,
     description: manifest.description,

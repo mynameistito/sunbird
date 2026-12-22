@@ -256,7 +256,17 @@ pub mod pane {
          PoisonError,
       },
    };
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   use std::time::{
+      Duration,
+      Instant,
+   };
 
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   use phoenix_runtime::{
+      Gesture,
+      UiRefusal,
+   };
    use phoenix_sigs::locate::chat::PaneCommands;
 
    /// `WeakEntity<ChatPaneView>`: its id, ref counts and type.
@@ -274,6 +284,21 @@ pub mod pane {
    /// The pane each drawn message's row belongs to.
    static PANES: LazyLock<Mutex<HashMap<u64, Handle>>> =
       LazyLock::new(|| Mutex::new(HashMap::new()));
+   /// A plugin's command waiting for the next input, since the handler needs
+   /// the window and app that GPUI only passes to input listeners.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   static QUEUED: Mutex<Option<Queued>> = Mutex::new(None);
+   /// How long a queued command waits, so a mouse move long after the
+   /// shortcut doesn't start a reply.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   const QUEUED_FOR: Duration = Duration::from_secs(2);
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   struct Queued {
+      message: u64,
+      gesture: Gesture,
+      at:      Instant,
+   }
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
       match crate::located::PANE_COMMANDS.get(ix) {
@@ -321,6 +346,46 @@ pub mod pane {
       }
       panes.insert(message, handle);
    }
+
+   /// Queues `gesture` on `message` for the next input Discord's window
+   /// dispatches, which [`run_queued`] runs it in.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   pub fn queue(message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
+      if !crate::gpui_shortcuts::ready() || COMMANDS.get().is_none() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      if !PANES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .contains_key(&message)
+      {
+         return Err(UiRefusal::Failed);
+      }
+      *QUEUED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Queued {
+         message,
+         gesture,
+         at: Instant::now(),
+      });
+      Ok(())
+   }
+
+   /// Runs the queued command, from the input dispatch of `window` and `app`
+   /// once it returns.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   pub fn run_queued(window: *const c_void, app: *mut u8) {
+      let queued = QUEUED.lock().unwrap_or_else(PoisonError::into_inner).take();
+      let Some(queued) = queued.filter(|queued| queued.at.elapsed() <= QUEUED_FOR) else {
+         return;
+      };
+      let item = match queued.gesture {
+         Gesture::Reply => "reply",
+         Gesture::Edit => "edit",
+      };
+      if !run(item, queued.message, window, app) {
+         log::warn!("start gesture: {} has no pane any more", queued.message);
+      }
+   }
+
    /// Runs `item` (`reply` or `edit`) on `message` in its row's pane, with the
    /// click's window and app. Whether it ran.
    pub fn run(item: &str, message: u64, window: *const c_void, app: *mut u8) -> bool {

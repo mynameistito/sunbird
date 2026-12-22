@@ -84,6 +84,46 @@ pub fn send_within(
    follow(request, allowed, send)
 }
 
+/// Whether `url` is plain http on the machine's own network, where TLS is
+/// not needed: localhost, `.local` hosts, loopback, private and link-local
+/// addresses.
+#[must_use]
+pub fn local_http(url: &str) -> bool {
+   let Some(rest) = url.strip_prefix("http://") else {
+      return false;
+   };
+   let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+   let host = authority.rsplit('@').next().unwrap_or(authority);
+   let host = if let Some(rest) = host.strip_prefix('[') {
+      let Some((inner, _)) = rest.split_once(']') else {
+         return false;
+      };
+      inner
+   } else {
+      host.split(':').next().unwrap_or(host)
+   };
+   if host.is_empty() {
+      return false;
+   }
+   let trimmed = host.trim_end_matches('.');
+   if trimmed.eq_ignore_ascii_case("localhost")
+      || (trimmed.len() > ".local".len()
+         && trimmed[trimmed.len() - ".local".len()..].eq_ignore_ascii_case(".local"))
+   {
+      return true;
+   }
+   trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+      match ip {
+         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+         std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+         },
+      }
+   })
+}
+
+
 pub(crate) fn send_plugin(
    request: Request,
    permissions: &crate::permissions::Permissions,
@@ -338,5 +378,32 @@ mod tests {
       assert!(
          matches!(result, Err(FetchError::Platform { message, .. }) if message.contains("redirects"))
       );
+   }
+
+   #[test]
+   fn local_http_takes_only_this_network() {
+      use super::local_http;
+
+      for url in [
+         "http://localhost:8765/manifest.json",
+         "http://192.168.1.20/x",
+         "http://10.0.0.2:80/x?y",
+         "http://172.16.4.4/x",
+         "http://127.0.0.1/x",
+         "http://[::1]:9000/x",
+         "http://phone.local/x",
+         "http://user@192.168.0.2/x",
+      ] {
+         assert!(local_http(url), "{url}");
+      }
+      for url in [
+         "https://example.com/x",
+         "http://example.com/x",
+         "http://8.8.8.8/x",
+         "http://172.32.0.1/x",
+         "ftp://192.168.1.1/x",
+      ] {
+         assert!(!local_http(url), "{url}");
+      }
    }
 }

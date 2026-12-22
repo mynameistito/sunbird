@@ -50,6 +50,7 @@ enum Grant {
    DiscordRead,
    DiscordWrite,
    Http,
+   Files,
    Messages,
    Native,
    GatewaySend,
@@ -64,6 +65,7 @@ impl Grant {
          "discord_read" => Ok(Self::DiscordRead),
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
+         "files" => Ok(Self::Files),
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
@@ -71,8 +73,8 @@ impl Grant {
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send, global_shortcuts",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, files, \
+                messages, native, gateway_send, global_shortcuts",
             ))
          },
       }
@@ -85,6 +87,7 @@ impl Grant {
          Self::DiscordRead => "with-discord-read",
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
+         Self::Files => "with-files",
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",
@@ -1086,6 +1089,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    }
    if gateway_send {
       errors.push(quote!(#imports::gateway_send::SendError));
+   }
+   if has(|grant| matches!(grant, Grant::Files)) {
+      errors.push(quote!(#imports::files::FileError));
    }
    let require_http = has(|grant| matches!(grant, Grant::Http)).then(|| {
       quote!(#imports::http::require_grant();)

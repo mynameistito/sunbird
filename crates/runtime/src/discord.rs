@@ -317,7 +317,8 @@ struct Slot {
 /// The JS hooks' action on a request, settled once.
 #[derive(Default)]
 pub struct Verdict {
-   slot: Mutex<Slot>,
+   slot:    Mutex<Slot>,
+   preview: Option<Condvar>,
 }
 
 impl Verdict {
@@ -335,13 +336,38 @@ impl Verdict {
       slot.action = Some(action);
       let waker = slot.waker.take();
       drop(slot);
+      if let Some(ready) = &self.preview {
+         ready.notify_one();
+      }
       if let Some(waker) = waker {
          waker.wake();
       }
    }
 
-   fn now(&self) -> Option<RequestAction> {
-      self.lock().action.take()
+   /// The synchronous part of the chain is still useful if a promise stalls.
+   pub(crate) fn before_promise(&self, body: &[u8]) {
+      if self.preview.is_some() {
+         self
+            .lock()
+            .action
+            .get_or_insert_with(|| RequestAction::Replace(body.to_vec()));
+      }
+   }
+
+   fn answer(&self, wait: Duration) -> Option<RequestAction> {
+      let mut slot = self.lock();
+      if let Some(ready) = &self.preview {
+         (slot, _) = ready
+            .wait_timeout_while(slot, wait, |slot| !slot.settled)
+            .unwrap_or_else(PoisonError::into_inner);
+         slot.settled = true;
+         return Some(slot.action.take().unwrap_or(RequestAction::Pass));
+      }
+      slot.action.take()
+   }
+
+   pub(crate) fn expired(&self) -> bool {
+      self.preview.is_some() && self.lock().settled
    }
 
    fn waiting(&self) -> bool {
@@ -698,6 +724,29 @@ pub fn observe_request(
       path: path.split('?').next().unwrap_or(path),
       bytes: body.len(),
    });
+   hooked(method, path, body, None)
+}
+
+/// Runs the request hooks without sending anything or recording a session.
+pub(crate) fn rehearse_request(path: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+   hooked("POST", path, &body, Some(Duration::from_secs(15)))
+      .now_or_pass()
+      .outgoing(body)
+}
+
+impl RequestAction {
+   /// The outbound body, unless a hook cancelled or answered the request.
+   #[must_use]
+   pub fn outgoing(self, body: Vec<u8>) -> Option<Vec<u8>> {
+      match self {
+         Self::Pass => Some(body),
+         Self::Replace(body) | Self::Rewrite { body, .. } => Some(body),
+         Self::Drop | Self::Respond { .. } => None,
+      }
+   }
+}
+
+fn hooked(method: &str, path: &str, body: &[u8], wait: Option<Duration>) -> Observed {
    let matched = matching_request_hooks(method, path);
    if matched.is_empty() || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
@@ -705,7 +754,10 @@ pub fn observe_request(
    let (wasm, js) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & crate::wasm::OWNED != 0);
-   let verdict = Arc::new(Verdict::default());
+   let verdict = Arc::new(Verdict {
+      preview: wait.map(|_| Condvar::new()),
+      ..Verdict::default()
+   });
    if js.is_empty() {
       verdict.settle(RequestAction::Pass);
    } else if let Some(engine) = crate::engine() {
@@ -713,7 +765,7 @@ pub fn observe_request(
    } else {
       verdict.settle(RequestAction::Pass);
    }
-   if let Some(js) = verdict.now() {
+   if let Some(js) = verdict.answer(wait.unwrap_or_default()) {
       return Observed::Now(crate::after_js_hooks(js, &wasm, method, path, body));
    }
    if !verdict.expire_later() {
@@ -1056,6 +1108,36 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_preview_keeps_the_first_rewrite_if_a_later_hook_times_out() {
+      let verdict = Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      };
+      verdict.before_promise(b"first");
+      verdict.before_promise(b"later");
+      assert!(
+         matches!(verdict.answer(Duration::ZERO), Some(RequestAction::Replace(body)) if body == b"first")
+      );
+      assert!(verdict.expired());
+   }
+
+   #[test]
+   fn a_preview_waits_for_a_late_cancellation() {
+      let verdict = Arc::new(Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      });
+      verdict.before_promise(b"first");
+      let answer = Arc::clone(&verdict);
+      let hook = thread::spawn(move || answer.settle(RequestAction::Drop));
+      assert!(matches!(
+         verdict.answer(Duration::from_secs(1)),
+         Some(RequestAction::Drop)
+      ));
+      hook.join().unwrap();
+   }
 
    #[test]
    fn spotify_profiles_read_as_premium() {

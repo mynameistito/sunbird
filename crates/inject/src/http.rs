@@ -804,21 +804,19 @@ mod tests {
 
    #[test]
    fn download_fails_when_a_read_stalls() {
-      let (url, server) = start_server(
-         Vec::new(),
-         Duration::ZERO,
-         Duration::from_millis(500),
-         Some(4),
-      );
+      // The limit also covers connecting, which a busy builder can take over
+      // 100 ms to do.
+      let (url, server) = start_server(Vec::new(), Duration::ZERO, Duration::from_secs(3), Some(4));
       let dir = std::env::temp_dir().join(format!("sunbird-http-stalled-{}", std::process::id()));
       fs::create_dir_all(&dir).unwrap();
       let dest = dir.join("phoenix.dll");
       let cancel = AtomicBool::new(false);
-      let result =
-         crate::http::download(&url, &dest, Duration::from_millis(100), &cancel, |_, _| {
-            Ok(())
-         });
-      assert!(result.is_err());
+      let err = crate::http::download(&url, &dest, Duration::from_secs(2), &cancel, |_, _| Ok(()))
+         .unwrap_err()
+         .to_string();
+      // Checked before the join, which never returns when the download gave up
+      // before it connected.
+      assert!(err.contains("WinHttpReadData"), "{err}");
       server.join().unwrap();
       fs::remove_file(&dest).ok();
       fs::remove_dir_all(&dir).unwrap();

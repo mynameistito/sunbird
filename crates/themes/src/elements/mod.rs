@@ -29,6 +29,8 @@ use crate::{
    elements::{
       props::{
          Block,
+         Edges,
+         Len,
          Prop,
          accepts,
          declaration,
@@ -63,6 +65,27 @@ pub struct Sheet {
 }
 
 impl Sheet {
+   /// The final radius shared by all four corners of the root box.
+   #[must_use]
+   pub fn root_radius(&self) -> Option<Len> {
+      let root = Selector::parse("#root::box").ok()?;
+      let mut corners = [None; 4];
+      for rule in &self.rules {
+         if rule.selector != root || rule.block != Block::Set {
+            continue;
+         }
+         for prop in rule.props.iter() {
+            if let Prop::Edge(Edges::Radius, corner, len) = prop {
+               *corners.get_mut(usize::from(*corner))? = Some(match len {
+                  Len::Dpx(0.0) => Len::Px(0.0),
+                  _ => *len,
+               });
+            }
+         }
+      }
+      corners[0].filter(|&len| corners == [Some(len); 4])
+   }
+
    /// How many rules a sheet may have, one for each selector and each a
    /// color derives: some fifty times what Midnight and system24 have.
    const MOST: usize = 4096;
@@ -116,6 +139,15 @@ impl fmt::Display for Problem {
 }
 
 impl Elements {
+   /// The root radius when it is the same in both modes.
+   #[must_use]
+   pub fn root_radius(&self) -> Option<Len> {
+      self
+         .dark
+         .root_radius()
+         .filter(|&len| self.light.root_radius() == Some(len))
+   }
+
    /// The element rules of `texts`, read in turn as one sheet, with the
    /// variables of `spec`, whose tokens the token reader read from them.
    pub(crate) fn parse(texts: &[String], spec: &ThemeSpec) -> Self {

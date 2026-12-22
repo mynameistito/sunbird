@@ -80,6 +80,7 @@ impl Tree {
    pub fn slots(&self) -> Vec<(i32, Slot)> {
       let mut slots = self
          .slot
+         .clone()
          .map(|slot| (self.id, slot))
          .into_iter()
          .collect::<Vec<_>>();

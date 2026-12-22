@@ -5,7 +5,10 @@
 
 use std::{
    ffi::c_void,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    str::FromStr,
    sync::Arc,
    time::{
@@ -211,6 +214,10 @@ pub enum Tweak {
    /// Wheel scrolling in the message and DM lists goes GPUI's line height per
    /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
    WheelLineHeight,
+   /// A middle press scrolls the box under it toward the pointer until the
+   /// next press, or until the button is let go after a drag. x86-64 and
+   /// macOS.
+   MiddleClickAutoscroll,
    /// New and deleted messages appear and disappear without fading.
    NoAnimationMessageFade,
    /// In a message box Enter starts a new line and Ctrl+Enter sends.
@@ -324,6 +331,7 @@ impl FromStr for Tweak {
          "spotify-free-listen-along" => Self::SpotifyFreeListenAlong,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
          "wheel-line-height" => Self::WheelLineHeight,
+         "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
@@ -368,6 +376,12 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// A small mark on a message, by message id: after the author's name
+   /// where the message shows one, else beside its text while the pointer is
+   /// over the message, or under its content where a row cannot tell the
+   /// pointer is over it. Phones draw it after the timestamp, or beside the
+   /// text of a message that shows none.
+   MessageMark,
    /// A message's body text, which a decorator's tint mixes into, by message
    /// id.
    MessageText,
@@ -398,6 +412,8 @@ pub enum Decoration {
    MessageToolbar,
    /// A message's pictures, which a drawing turns gray, by message id.
    MessageMedia,
+   /// The character count under the message box, by `limit << 32 | length`.
+   ComposerCount,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -864,6 +880,18 @@ pub enum PageKind {
       text:  String,
       color: Option<u32>,
    },
+   /// Plugin-set colors carry a revision so queued picks cannot overwrite a
+   /// reset.
+   ColorPicker {
+      color:    u32,
+      revision: u64,
+   },
+   ColorSwatches {
+      color:    u32,
+      default:  u32,
+      presets:  Vec<u32>,
+      revision: u64,
+   },
    /// Discord markup drawn like a message.
    Markup(String),
    /// The first child with its siblings floating over it on hover.
@@ -908,6 +936,8 @@ pub enum PageControl {
    Radio,
    Checkbox,
    Badge,
+   ColorPicker,
+   ColorSwatches,
    Markup,
    HoverRow,
    Panes,
@@ -922,6 +952,11 @@ pub enum PageEvent {
    Pressed(u32),
    Toggled(u32, bool),
    Typed(u32, String),
+   Picked {
+      node:     u32,
+      color:    u32,
+      revision: u64,
+   },
    /// A range's pair in its own units, with the scale the drag was drawn on,
    /// so a drag on a scale the plugin has since replaced is dropped.
    Dragged {
@@ -967,6 +1002,10 @@ pub enum MenuTarget {
    Guild,
    /// The toolbar over a hovered message, where a row is a button.
    MessageToolbar,
+   /// A server folder in the server list.
+   Folder,
+   /// The menu where you set your status, on yourself.
+   Status,
 }
 
 /// Which side of one of Discord's own menu rows a plugin's row goes.
@@ -1055,12 +1094,14 @@ pub struct ThemeInfo {
    pub author:      Option<String>,
 }
 
-/// Colors or fonts a wasm plugin sets, taken back by the id it set them with.
+/// Colors, fonts or message timestamps a wasm plugin sets, taken back by the
+/// id it set them with.
 #[derive(Clone, Debug)]
 pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
+   Timestamps(crate::timestamps::Timestamps),
 }
 
 /// A picker under the message box whose presses plugins take.
@@ -1507,6 +1548,16 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// What the open channel's message box holds, or `None` without one to read.
+   fn composer_text(&self) -> Option<String> {
+      None
+   }
+
+   /// Starts `gesture` on `message` as a double tap that picked it would.
+   fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Registers a wasm plugin's slash command with the platform's `/` list.
    fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
       Err(CommandRefusal::NotOnThisPlatform)
@@ -1621,6 +1672,16 @@ pub trait Platform: Sync {
 
    fn open_themes_folder(&self) -> Result<(), LookError> {
       Err(LookError::NotOnThisPlatform)
+   }
+
+   /// Show an existing export directory in the file manager. Blocks.
+   fn show_folder(&self, _dir: &Path) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Native Save As dialog. Blocks until the user chooses a path or cancels.
+   fn save_path(&self, _suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {

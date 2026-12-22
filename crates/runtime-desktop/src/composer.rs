@@ -3,37 +3,131 @@
 //! the chat bar's own through a detour on the bar's render. The same buttons
 //! go in the account row too, for `phoenix.ui.addAccountButton`.
 
-use std::sync::{
-   Mutex,
-   OnceLock,
-   PoisonError,
-   atomic::{
-      AtomicU8,
-      Ordering,
+use std::{
+   ptr,
+   sync::{
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicU8,
+         Ordering,
+      },
    },
 };
 
+use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    CodePatch,
    apply_all,
-   composer::composer_gift,
+   composer::{
+      composer_gift,
+      dm_rows,
+   },
 };
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub mod input;
 
+type RetainFn = unsafe extern "C" fn(*mut u8, usize);
+
+struct InstalledDmRows {
+   orig:       RetainFn,
+   ptr_off:    usize,
+   len_off:    usize,
+   elem_size:  usize,
+   render_off: usize,
+   nitro:      usize,
+   shop:       usize,
+   quests:     usize,
+}
+
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
+static DM_ROWS: OnceLock<InstalledDmRows> = OnceLock::new();
 /// Plugins holding the gift button hidden.
 static HIDERS: Mutex<usize> = Mutex::new(0);
 
-/// Finds the gift button's branch from [`crate::prepare`], while the locator
-/// indexes are built.
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+/// Finds the gift button's branch and the DM entry-point filter from
+/// [`crate::prepare`], while the locator indexes are built.
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match crate::located::get("composer::composer_gift", || composer_gift(ix)) {
       Ok(patch) => {
          let _ = GIFT.set(patch);
       },
       Err(err) => log::warn!("composer gift: {err}, the gift button stays"),
+   }
+   install_dm_rows(image, ix);
+}
+
+fn install_dm_rows(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("composer::dm_rows", || dm_rows(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("dm rows: {err}, hidden DM rows fall back to display:none");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and `retain_detour`
+   // matches `Vec::retain_mut`'s `(vec, env) -> ()` signature.
+   let Some(orig) = (unsafe {
+      crate::hook::<RetainFn>(
+         image,
+         found.retain,
+         retain_detour as *const () as usize,
+         "dm rows: retain hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = DM_ROWS.set(InstalledDmRows {
+      orig,
+      ptr_off:    found.ptr_off,
+      len_off:    found.len_off,
+      elem_size:  found.elem_size,
+      render_off: found.render_off,
+      nitro:      found.nitro,
+      shop:       found.shop,
+      quests:     found.quests,
+   });
+}
+
+/// Drops hidden Nitro, Shop and Quests rows from `Vec<AreaRowDescriptor>`.
+///
+/// Removing them before Discord builds `dm-top-item` wrappers keeps the
+/// accessibility tree and keyboard navigation free of empty placeholder items.
+unsafe extern "C" fn retain_detour(vec: *mut u8, env: usize) {
+   let state = DM_ROWS
+      .get()
+      .expect("dm rows detour only runs after DM_ROWS is set");
+   // SAFETY: forwards Discord's own `Vec::retain_mut` arguments.
+   unsafe { (state.orig)(vec, env) };
+   let bits = HIDDEN_ROWS.load(Ordering::Acquire);
+   if bits == 0 || vec.is_null() {
+      return;
+   }
+   // SAFETY: `vec` is a live `Vec<AreaRowDescriptor>` whose elements are
+   // trivially copyable (`elem_size` bytes, no Drop glue).
+   unsafe {
+      let data = vec.add(state.ptr_off).cast::<*mut u8>().read_unaligned();
+      let len = vec.add(state.len_off).cast::<usize>().read_unaligned();
+      if data.is_null() || len == 0 {
+         return;
+      }
+      let mut write = 0;
+      for read in 0..len {
+         let src = data.add(read * state.elem_size);
+         let render = src.add(state.render_off).cast::<usize>().read_unaligned();
+         let hidden = (bits & Row::Nitro.bit() != 0 && render == state.nitro)
+            || (bits & Row::Shop.bit() != 0 && render == state.shop)
+            || (bits & Row::Quests.bit() != 0 && render == state.quests);
+         if !hidden {
+            if write != read {
+               ptr::copy(src, data.add(write * state.elem_size), state.elem_size);
+            }
+            write += 1;
+         }
+      }
+      vec.add(state.len_off).cast::<usize>().write_unaligned(write);
    }
 }
 

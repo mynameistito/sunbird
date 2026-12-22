@@ -237,6 +237,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
             color: None,
             tint:  None,
             icons: Vec::new(),
+            icon_tint: None,
          });
       }
       if let Some(object) = value.as_object() {
@@ -269,6 +270,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
                .filter(|uri| image_allowed(ctx, plugin, uri))
                .collect(),
+            icon_tint: None,
          });
       }
       Some(Rendered {
@@ -276,6 +278,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
          color: None,
          tint:  None,
          icons: Vec::new(),
+         icon_tint: None,
       })
    });
    Outcome::Text(rendered)
@@ -700,9 +703,11 @@ fn add_contribution<'js>(
       | Target::ActionTop
       | Target::ChannelAction
       | Target::ServerAction
-      | Target::GifPicker => (label.is_some(), "label and onPress"),
+      | Target::GifPicker
+      | Target::Status => (label.is_some(), "label and onPress"),
       Target::Content
       | Target::Timestamp
+      | Target::Mark
       | Target::Member
       | Target::ProfileName
       | Target::Author => (evaluate.is_some(), "render"),
@@ -712,7 +717,7 @@ fn add_contribution<'js>(
    };
    let missing_press = matches!(
       target,
-      Target::Header | Target::Composer | Target::Action | Target::GifPicker
+      Target::Header | Target::Composer | Target::Action | Target::GifPicker | Target::Status
    ) && press.is_none();
    if !needs.0 || missing_press {
       return Err(Exception::throw_type(

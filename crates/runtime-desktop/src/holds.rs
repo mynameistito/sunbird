@@ -72,6 +72,7 @@ pub enum Hold {
    Spotify(Tweak),
    SpotifyPremium,
    WheelLineHeight,
+   Autoscroll,
    NativeTitlebar,
    NoMessageFade,
    CtrlEnterSend,
@@ -114,6 +115,7 @@ impl Hold {
          Self::Spotify(_) => "Spotify",
          Self::SpotifyPremium => "Spotify profile",
          Self::WheelLineHeight => "scroll wheel",
+         Self::Autoscroll => "middle-click scrolling",
          Self::NativeTitlebar => "titlebar",
          Self::NoMessageFade => "message fade",
          Self::CtrlEnterSend => "message box keys",
@@ -186,6 +188,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::WheelLineHeight => wheel::acquire(),
       #[cfg(not(all(target_os = "linux", x86_desktop)))]
       Hold::WheelLineHeight => false,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      Hold::Autoscroll => crate::autoscroll::acquire(),
+      #[cfg(not(any(x86_desktop, target_os = "macos")))]
+      Hold::Autoscroll => false,
       #[cfg(target_os = "linux")]
       Hold::NativeTitlebar => crate::titlebar::ready(),
       #[cfg(not(target_os = "linux"))]
@@ -272,6 +278,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::WheelLineHeight => wheel::release(),
          #[cfg(not(all(target_os = "linux", x86_desktop)))]
          Hold::WheelLineHeight => {},
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         Hold::Autoscroll => crate::autoscroll::release(),
+         #[cfg(not(any(x86_desktop, target_os = "macos")))]
+         Hold::Autoscroll => {},
          Hold::HiddenGift => {
             composer::hide_gift(false);
          },

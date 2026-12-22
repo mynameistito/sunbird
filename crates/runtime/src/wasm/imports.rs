@@ -1304,6 +1304,19 @@ impl Drop for SendHook {
    }
 }
 
+/// A message [`crate::local`] added for a plugin, deleted as the plugin drops it.
+pub struct LocalMessage {
+   target:  Destination,
+   channel: String,
+   id:      String,
+}
+
+impl Drop for LocalMessage {
+   fn drop(&mut self) {
+      let _ = crate::local::delete_for(&self.channel, &self.id, Some(self.target));
+   }
+}
+
 impl messages::Host for Guest {
    fn hook_send(&mut self, tag: u32) -> wasmtime::Result<Resource<SendHook>> {
       let id = next_id();
@@ -1321,6 +1334,118 @@ impl messages::Host for Guest {
 
    fn hook_sticker_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
       self.hook_picks(Picker::Sticker, tag)
+   }
+
+   fn is_preview(&mut self) -> bool {
+      PREVIEWING.get()
+   }
+
+   fn composer_text(&mut self) -> Option<String> {
+      if self.blocking {
+         return None;
+      }
+      crate::platform()?.composer_text()
+   }
+
+   fn show_local(
+      &mut self,
+      place: Place,
+      text: String,
+      author: String,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      let Some(channel) = place.channel.map(|id| id.to_string()) else {
+         return Ok(None);
+      };
+      // A composer has no source gateway event to identify a store among several.
+      let Some(front) = crate::account::current_user() else {
+         return Ok(None);
+      };
+      let target = Destination { front, store: None };
+      if !target.active() {
+         return Ok(None);
+      }
+      let guild = place.guild.map(|id| id.to_string());
+      let embeds = RawValue::from_string("[]".to_owned())?;
+      let options = crate::local::Options {
+         author:   &author,
+         guild_id: guild.as_deref(),
+         embeds:   &embeds,
+      };
+      let Some(id) = crate::local::add_for(&channel, &text, &options, Some(target)) else {
+         return Ok(None);
+      };
+      Ok(Some(self.table.push(LocalMessage {
+         target,
+         channel,
+         id,
+      })?))
+   }
+}
+
+impl<T: Send> messages::HostWithStore<T> for HasSelf<Guest> {
+   async fn sent_as(accessor: &Accessor<T, Self>, place: Place, text: String) -> Option<String> {
+      if accessor.with(|mut access| access.get().blocking) {
+         return None;
+      }
+      let channel = place.channel?.to_string();
+      off_thread(&owner(accessor), move || rehearse_send(&channel, text))
+         .await
+         .flatten()
+   }
+}
+
+thread_local! {
+   // Blocking send and request hooks run on the calling thread.
+   #[cfg_attr(target_os = "android", allow(
+      clippy::missing_const_for_thread_local,
+      reason = "Android Clippy flags the already const thread-local initializer"
+   ))]
+   static PREVIEWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `text` sent in `channel` goes out as: past the send hooks, then as
+/// the message Discord would post past the request hooks. Blocks on each
+/// plugin with a hook, so call it off Discord's UI threads.
+#[must_use]
+pub fn rehearse_send(channel: &str, text: String) -> Option<String> {
+   PREVIEWING.set(true);
+   let result = preview_body(channel, text);
+   PREVIEWING.set(false);
+   result
+}
+
+fn preview_body(channel: &str, mut text: String) -> Option<String> {
+   #[derive(serde::Serialize)]
+   struct Draft<'a> {
+      content: &'a str,
+      nonce:   String,
+      tts:     bool,
+      flags:   u32,
+   }
+   #[derive(serde::Deserialize)]
+   struct Posted {
+      content: String,
+   }
+   if let Some(engine) = crate::engine() {
+      text = engine.with(|ctx| crate::js::messages::intercept_text(&ctx, channel, text))?;
+   }
+   let text = on_send(text, Some(channel))?;
+   let draft = serde_json::to_vec(&Draft {
+      content: &text,
+      nonce:   next_id().to_string(),
+      tts:     false,
+      flags:   0,
+   })
+   .ok()?;
+   let path = format!("/channels/{channel}/messages");
+   let posted = crate::discord::rehearse_request(&path, draft)?;
+   Some(serde_json::from_slice::<Posted>(&posted).ok()?.content)
+}
+
+impl messages::HostLocalMessage for Guest {
+   fn drop(&mut self, message: Resource<LocalMessage>) -> wasmtime::Result<()> {
+      self.table.delete(message)?;
+      Ok(())
    }
 }
 
@@ -2826,6 +2951,19 @@ impl Guest {
    }
 }
 
+// Discord copies every preset into native storage on each draw.
+fn color_swatches(mut swatches: ui::ColorSwatches) -> Result<Made, ui::UiError> {
+   if swatches.presets.len() > 256 {
+      return Err(ui::UiError::Invalid);
+   }
+   swatches.color &= 0xFF_FFFF;
+   swatches.default &= 0xFF_FFFF;
+   for color in &mut swatches.presets {
+      *color &= 0xFF_FFFF;
+   }
+   Ok(Made::ColorSwatches(swatches, next_id()))
+}
+
 /// Refuses a slider Discord's `SliderState::new` would panic on (a range
 /// running backwards) or that could never move.
 fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
@@ -3090,6 +3228,34 @@ impl ui::HostNode for Guest {
       checkbox: ui::Checkbox,
    ) -> Result<(), ui::UiError> {
       self.update_made(&node, Made::Checkbox(checkbox))
+   }
+
+   fn create_color_picker(&mut self, tag: u32, color: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(
+         tag,
+         PageControl::ColorPicker,
+         Made::ColorPicker(color & 0xFF_FFFF, next_id()),
+      )
+   }
+
+   fn update_color_picker(&mut self, node: Resource<Node>, color: u32) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::ColorPicker(color & 0xFF_FFFF, next_id()))
+   }
+
+   fn create_color_swatches(
+      &mut self,
+      tag: u32,
+      swatches: ui::ColorSwatches,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ColorSwatches, color_swatches(swatches)?)
+   }
+
+   fn update_color_swatches(
+      &mut self,
+      node: Resource<Node>,
+      swatches: ui::ColorSwatches,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, color_swatches(swatches)?)
    }
 
    fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
@@ -3570,6 +3736,14 @@ impl ui::Host for Guest {
       self.add_menu_row(tag, target, action)
    }
 
+   fn add_status_action(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_status_row(tag, action)
+   }
+
    fn add_gif_action(
       &mut self,
       tag: u32,
@@ -3601,6 +3775,17 @@ impl ui::Host for Guest {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .insert_composer(&text)
+         .map_err(refusal)
+   }
+
+   fn start_gesture(&mut self, message: u64, gesture: ui::Gesture) -> Result<(), ui::UiError> {
+      let gesture = match gesture {
+         ui::Gesture::Reply => crate::Gesture::Reply,
+         ui::Gesture::Edit => crate::Gesture::Edit,
+      };
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .start_gesture(message, gesture)
          .map_err(refusal)
    }
 

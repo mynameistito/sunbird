@@ -69,7 +69,6 @@ use phoenix_ui_mobile::{
    Prop,
    Props,
    ViewKind,
-   encode,
    inspect::TreeJson,
    mirror::Mirror,
    set_prop,
@@ -167,8 +166,12 @@ pub struct Rendered {
    /// Under a message's content: the color of its author and text (32-bit
    /// ARGB).
    pub tint:  Option<i64>,
-   /// Images drawn after names by member and header decorations.
+   /// Images drawn after names by member and header decorations, and as a
+   /// message's mark.
    pub icons: Vec<String>,
+   /// The color a message's mark fills its images with (32-bit ARGB), which
+   /// other places show as they are.
+   pub icon_tint: Option<i64>,
 }
 
 /// A plugin's answer for one place: the text it renders, or whether its row
@@ -454,6 +457,9 @@ struct Patches {
    confirmations:  HashMap<i32, delete_confirm::Question>,
    /// How often each pending answer found its plugin busy.
    busy:           HashMap<(ContributionId, Place), u8>,
+   /// The pending answers a later opening asked for again, which are asked
+   /// once more when they come.
+   stale:          HashSet<(ContributionId, Place)>,
    next_id:        i32,
    /// The channel last seen open.
    channel:        Option<String>,
@@ -571,7 +577,7 @@ pub fn start() {
       .spawn(move || {
          for job in receiver {
             let ops = run(job);
-            if !ops.is_empty() && !bridge::apply_ops(&encode(&ops)) {
+            if !ops.is_empty() && !bridge::apply_ops(ops) {
                log::warn!("patches: the UI update did not apply");
             }
          }
@@ -625,6 +631,8 @@ pub fn remove(id: ContributionId) {
    state
       .results
       .retain(|(contribution, _), _| *contribution != id);
+   // An answer on its way for it asks nothing further.
+   state.stale.retain(|(contribution, _)| *contribution != id);
    drop(state);
    queue(Job::Refresh(target));
 }
@@ -842,6 +850,10 @@ pub fn forget(plugin: &str) {
    state
       .results
       .retain(|(contribution, _), _| !gone.contains(contribution));
+   // An answer on its way for one of them asks nothing further.
+   state
+      .stale
+      .retain(|(contribution, _)| !gone.contains(contribution));
    let had_commands = state
       .commands
       .iter()
@@ -891,7 +903,7 @@ pub fn forget(plugin: &str) {
 
 const HIDDEN: Prop = Prop::named("hidden");
 
-fn number(value: &Value) -> Option<f64> {
+pub fn number(value: &Value) -> Option<f64> {
    match value {
       Value::F64(number) => Some(*number),
       Value::I32(number) => Some(f64::from(*number)),

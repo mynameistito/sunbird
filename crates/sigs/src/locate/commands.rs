@@ -1449,6 +1449,8 @@ fn app_tag(browse: &Func<'_>, builtin_tag: u64) -> Found<u64> {
 /// first small constant stored and the first multiplier after it.
 fn browse_section(ix: &Index<'_>, browse: &Func<'_>, key: usize) -> Found<(u64, usize)> {
    const MOST_TAG: u64 = 8;
+   const MIN_SECTION: u64 = 0x40;
+   const MAX_SECTION: u64 = 0x200;
    let steps = browse.flat_steps();
    let last = steps
       .iter()
@@ -1458,11 +1460,51 @@ fn browse_section(ix: &Index<'_>, browse: &Func<'_>, key: usize) -> Found<(u64, 
       .into_iter()
       .find(|&(.., tag)| tag > 0 && tag < MOST_TAG)
       .ok_or("browse stores no built-in section tag")?;
-   let size = steps[last + at..]
-      .iter()
-      .find_map(|step| stride(ix, step).filter(|&size| size >= 0x40))
+   let size = push_stride(ix, &steps[last + at..], MIN_SECTION..=MAX_SECTION)
       .ok_or("browse pushes no built-in section")?;
    Ok((tag, usize::try_from(size).map_err(|err| err.to_string())?))
+}
+
+/// The first word-aligned multiplier in `range`: an x86 `imul reg, src, imm`,
+/// or an arm64 `mul`/`madd` multiplying by a constant loaded earlier.
+fn push_stride(
+   ix: &Index<'_>,
+   steps: &[Step],
+   range: std::ops::RangeInclusive<u64>,
+) -> Option<u64> {
+   const ARM64_MADD_MASK: u32 = 0xFFE0_8000;
+   const ARM64_MADD: u32 = 0x9B00_0000;
+   let mut held = [None::<u64>; 32];
+   let valid = |size: u64| range.contains(&size) && size.is_multiple_of(8);
+   for step in steps {
+      if matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)) {
+         if let Some(size) = stride(ix, step).filter(|&size| valid(size)) {
+            return Some(size);
+         }
+         continue;
+      }
+      if let Op::Imm { reg, value } = step.op {
+         if let Some(slot) = held.get_mut(usize::from(reg)) {
+            *slot = Some(value);
+         }
+         continue;
+      }
+      if let Native::Arm64(Insn::Other(word)) = step.native
+         && (word & ARM64_MADD_MASK) == ARM64_MADD
+      {
+         let rn = ((word >> 5) & 31) as usize;
+         let rm = ((word >> 16) & 31) as usize;
+         if let Some(size) = held[rm].or(held[rn]).filter(|&size| valid(size)) {
+            return Some(size);
+         }
+      }
+      for (reg, slot) in held.iter_mut().enumerate() {
+         if step.writes & (1 << reg) != 0 {
+            *slot = None;
+         }
+      }
+   }
+   None
 }
 
 /// The constant words `steps` store, as `(step, base, offset, value)`, directly

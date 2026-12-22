@@ -26,6 +26,7 @@ use crate::{
          self,
          Val,
       },
+      op::decode_head,
    },
    locate::{
       abi::{
@@ -492,8 +493,12 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
 /// Settings rows that build a Mana `Switch` and then set its label,
 /// description and `on_change` and turn it into a `Div`, in that order.
 /// 2.0.101557 moved the Developer Mode row to a new component that builds no
-/// `Switch`.
-const SWITCH_ROWS: [&[u8]; 2] = [b"set-devmode", b"system-start-minimized"];
+/// `Switch`, and 2.0.101989 builds the System rows through another one.
+const SWITCH_ROWS: [&[u8]; 3] = [
+   b"set-devmode",
+   b"system-start-minimized",
+   b"a11y-desaturate",
+];
 
 /// The first of [`SWITCH_ROWS`] that builds a `Switch`.
 fn first_switch_row(ix: &Index<'_>) -> Found<SwitchRow> {
@@ -742,42 +747,54 @@ const fn pick_addr(op: Op) -> Option<usize> {
    }
 }
 
-/// The field GPUI's `Zed::Window` `WndProc` checks `wParam` against, as
-/// `wParam == *(rc + disp32)`. Only Windows builds have the window procedure.
-///
-/// Its messages from `WM_USER+1`, `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) among
-/// them, share one check: `msg - 0x401`, bounded, picked out of a bit mask by
-/// `bt`, then `cmp wparam, [rc + disp32]`.
-pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Instruction,
-      Mnemonic,
-      OpKind,
-      Register,
-   };
+/// What a forced redraw posts to a GPUI window on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForceUpdate {
+   /// `WM_GPUI_FORCE_UPDATE_WINDOW`: `WM_USER + 5` up to 2.0.101321 and
+   /// `WM_USER + 4` on 2.0.101989, where GPUI renumbered its messages.
+   pub message:    u32,
+   /// Where the window's state keeps the token `wParam` has to carry.
+   pub validation: usize,
+}
 
+/// [`ForceUpdate`] from GPUI's `Zed::Window` `WndProc`. Only Windows builds
+/// have the window procedure.
+///
+/// Its `WM_USER` messages share one check: `msg - 0x401`, bounded, picked out
+/// of a bit mask by `bt`, then `cmp wparam, [rc + disp32]`. 2.0.101989 moved
+/// the compare into a handler it calls with `rc + 0x10`. A jump table after
+/// the compare picks each message's case, and the forced update's case starts
+/// by calling `draw_window` with `force` set.
+pub fn force_update(ix: &Index<'_>) -> Found<ForceUpdate> {
    const BIAS: isize = -0x401;
-   const FORCE_UPDATE: u64 = 0x405 - 0x401;
-   // The `bt` and the compare follow the bias within this many steps.
+   // The `bt` follows the bias within this many steps, and the compare or the
+   // handler's call follows the `bt`.
    const REACH: usize = 8;
    if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
-      return window_validation_arm64(ix);
+      return force_update_arm64(ix);
    }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
    }
-   let decode = |at: usize| -> Option<Instruction> {
-      let code = ix.image.read(at, 15)?;
-      let insn = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).decode();
-      (!insn.is_invalid()).then_some(insn)
+   // `bt mask, index` with the mask's register loaded last before it.
+   let mask_of = |steps: &[Step], index: Reg| {
+      let bt = steps
+         .iter()
+         .position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Bt)))?;
+      let insn = x86_insn(ix, &steps[bt])?;
+      if gpr(insn.op1_register()) != Some(index) {
+         return None;
+      }
+      let mask = steps[..bt].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Imm { reg, value } if gpr(insn.op0_register()) == Some(reg) => Some(value),
+            _ => None,
+         }
+      })?;
+      Some((bt, mask))
    };
-   let gpr = |reg: Register| {
-      let full = reg.full_register();
-      full.is_gpr64().then(|| full.number())
-   };
-   let steps = window_proc(ix)?.steps();
+   let proc = window_proc(ix)?;
+   let steps = proc.steps();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Op::Offset {
@@ -789,13 +806,7 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          continue;
       };
       let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
-      let Some(bt) = near
-         .iter()
-         .position(|step| matches!(step.native, Native::X86(Mnemonic::Bt)))
-      else {
-         continue;
-      };
-      let Some(bt_insn) = decode(near[bt].at) else {
+      let Some((bt, mut mask)) = mask_of(near, index) else {
          continue;
       };
       let bound = near[..bt].iter().find_map(|step| {
@@ -804,72 +815,193 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
             _ => None,
          }
       });
-      // `bt mask, index`, the mask's register loaded last before it.
-      let mask = near[..bt].iter().rev().find_map(|step| {
-         match step.op {
-            Op::Imm { reg, value } if gpr(bt_insn.op0_register()) == Some(usize::from(reg)) => {
-               Some(value)
-            },
-            _ => None,
-         }
-      });
-      let (Some(bound), Some(mask)) = (bound, mask) else {
+      // Every bit of the mask is a message the bound lets through.
+      let Some(bound) = bound.filter(|&bound| bound < 64 && mask >> bound <= 1) else {
          continue;
       };
-      // Every bit of the mask is a message the bound lets through.
-      if gpr(bt_insn.op1_register()) != Some(usize::from(index))
-         || !(FORCE_UPDATE..64).contains(&bound)
-         || mask >> FORCE_UPDATE & 1 == 0
-         || mask >> bound > 1
+      let bt = at + 1 + bt;
+      let after = &steps[bt + 1..steps.len().min(bt + 1 + REACH)];
+      // 2.0.101989 tests a second mask where the `bt`'s branch goes.
+      if let Some(&Step {
+         op: Op::Branch(miss),
+         ..
+      }) = after.first()
+         && let Some((_, more)) = mask_of(&decode_head(ix.image, ix.isa, miss, proc.end, 2), index)
+         && more >> bound <= 1
       {
-         continue;
+         mask |= more;
       }
-      // The first instruction past the `bt` and its branch, and past the
-      // reload of the window's state from the frame that build 2383 puts there.
-      let Some(check) = near[bt + 1..]
+      // The first instruction past the branch and past the reload of the
+      // window's state from the frame that build 2383 puts there.
+      let inline = after
          .iter()
          .find(|step| {
             !matches!(step.op, Op::Branch(_))
                && !matches!(step.op, Op::Load { base, .. } if base == 4 || base == 5)
          })
-         .and_then(|step| decode(step.at))
-      else {
+         .and_then(|step| Some((proc, step.at, field_compare(ix, step)?.2)));
+      let Some((holder, compare, validation)) = inline.or_else(|| handler_check(ix, after)) else {
          continue;
       };
-      let base = check.memory_base();
-      if check.mnemonic() == Mnemonic::Cmp
-         && check.op_count() == 2
-         && check.op0_kind() == OpKind::Register
-         && gpr(check.op0_register()).is_some()
-         && check.op1_kind() == OpKind::Memory
-         && check.memory_size().size() == 8
-         && check.memory_index() == Register::None
-         && gpr(base).is_some()
-         && !matches!(base, Register::RSP | Register::RBP)
-      {
-         found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
+      if let Some(message) = forced_case(ix, &holder, compare, bound, mask) {
+         found.push(ForceUpdate {
+            message,
+            validation,
+         });
       }
    }
-   validation_offset(&found)
+   checked(&found)
 }
 
-fn validation_offset(found: &[usize]) -> Found<usize> {
-   let offset = crate::one("GPUI window validation check", found)?;
-   if !(0x400..=0x4000).contains(&offset) {
+/// The compare in the handler 2.0.101989 calls after the `bt`, as
+/// `cmp wparam, [this + disp32]`, its offset counted from the window state
+/// the procedure added to before the call.
+fn handler_check<'ix>(ix: &'ix Index<'_>, after: &[Step]) -> Option<(Func<'ix>, usize, usize)> {
+   // The handler's prologue before its compare.
+   const PROLOGUE: usize = 16;
+   let (this, wparam) = (ix.isa.arg(0)?, ix.isa.arg(3)?);
+   let call = after
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   let Op::Call(handler) = after[call].op else {
+      return None;
+   };
+   let moved = after[..call]
+      .iter()
+      .rev()
+      .find(|step| step.writes & 1 << this != 0)
+      .map_or(Some(0), |step| {
+         match step.op {
+            Op::Offset { reg, offset, .. } if reg == this => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      })?;
+   let handler = ix.function(handler).filter(|func| func.start == handler)?;
+   let head = decode_head(ix.image, ix.isa, handler.start, handler.end, PROLOGUE);
+   let cmp = head
+      .iter()
+      .position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Cmp)))?;
+   let (reg, base, offset) = field_compare(ix, &head[cmp])?;
+   (reg == wparam && base == this && head[..cmp].iter().all(|step| step.writes & 1 << this == 0))
+      .then_some((handler, head[cmp].at, moved + offset))
+}
+
+/// `cmp reg, [base + disp32]` at `step`, 8 bytes off a pointer rather than the
+/// frame, as its two registers and displacement.
+fn field_compare(ix: &Index<'_>, step: &Step) -> Option<(Reg, Reg, usize)> {
+   use iced_x86::{
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   let check = x86_insn(ix, step).filter(|insn| !insn.is_invalid())?;
+   let base = check.memory_base();
+   if check.mnemonic() != Mnemonic::Cmp
+      || check.op_count() != 2
+      || check.op0_kind() != OpKind::Register
+      || check.op1_kind() != OpKind::Memory
+      || check.memory_size().size() != 8
+      || check.memory_index() != Register::None
+      || matches!(base, Register::RSP | Register::RBP)
+   {
+      return None;
+   }
+   Some((
+      gpr(check.op0_register())?,
+      gpr(base)?,
+      usize::try_from(check.memory_displacement64()).ok()?,
+   ))
+}
+
+/// The one message `mask` lets through whose case, in the first jump table in
+/// `holder` past `compare`, forces a redraw. Windows x86-64 tables hold each
+/// case's offset from the table as an `i32`.
+fn forced_case(
+   ix: &Index<'_>,
+   holder: &Func<'_>,
+   compare: usize,
+   bound: u64,
+   mask: u64,
+) -> Option<u32> {
+   let steps = holder.steps();
+   let steps = &steps[steps.iter().position(|step| step.at > compare)?..];
+   let table = steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Addr { reg, target } = step.op else {
+         return None;
+      };
+      steps[at + 1..]
+         .iter()
+         .take(3)
+         .any(|step| {
+            matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+         })
+         .then_some(target)
+   })?;
+   let mut forced = Vec::new();
+   for case in (0..=bound).filter(|case| mask >> case & 1 != 0) {
+      let entry = table + 4 * usize::try_from(case).ok()?;
+      let offset = i32::from_le_bytes(ix.image.read(entry, 4)?.try_into().ok()?);
+      let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+      if !(holder.start..holder.end).contains(&target) {
+         return None;
+      }
+      if forces(ix, target, holder.end) {
+         forced.push(case);
+      }
+   }
+   match forced[..] {
+      [case] => u32::try_from(0x401 + case).ok(),
+      _ => None,
+   }
+}
+
+/// Whether the code at `case` starts by calling a function with 1 in its
+/// third argument, as `draw_window(handle, force: true)`, before any branch.
+fn forces(ix: &Index<'_>, case: usize, end: usize) -> bool {
+   const HEAD: usize = 8;
+   let Some(arg) = ix.isa.arg(2) else {
+      return false;
+   };
+   let head = decode_head(ix.image, ix.isa, case, end, HEAD);
+   let Some(call) = head
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_) | Op::Ret))
+   else {
+      return false;
+   };
+   matches!(head[call].op, Op::Call(_))
+      && head[..call]
+         .iter()
+         .rev()
+         .find(|step| step.writes & 1 << arg != 0)
+         .is_some_and(|step| {
+            step.op
+               == (Op::Imm {
+                  reg:   arg,
+                  value: 1,
+               })
+         })
+}
+
+fn checked(found: &[ForceUpdate]) -> Found<ForceUpdate> {
+   let found = crate::one("GPUI window validation check", found)?;
+   if !(0x400..=0x4000).contains(&found.validation) {
       return Err(format!(
-         "GPUI window validation offset out of range ({offset:#x})"
+         "GPUI window validation offset out of range ({:#x})",
+         found.validation
       ));
    }
-   Ok(offset)
+   Ok(found)
 }
 
-/// [`window_validation`] on Windows arm64: `sub index, msg, #0x401`, the
-/// bound, `lsl bit, #1, index` tested against the mask, then `ldr field,
-/// [rc, #offset]` and `cmp wparam, field`.
-fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
-   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+/// [`force_update`] on Windows arm64: `sub index, msg, #0x401`, the bound,
+/// `lsl bit, #1, index` tested against the mask, then `ldr field, [rc,
+/// #offset]` and `cmp wparam, field`. The messages' cases follow as a chain of
+/// `cmp msg, #message` and conditional branches.
+fn force_update_arm64(ix: &Index<'_>) -> Found<ForceUpdate> {
    const REACH: usize = 10;
-   let steps = window_proc(ix)?.steps();
+   let proc = window_proc(ix)?;
+   let steps = proc.steps();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Native::Arm64(Insn::Other(word)) = step.native else {
@@ -879,12 +1011,13 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
          continue;
       }
       let index = (word & 0x1F) as Reg;
+      let msg = ((word >> 5) & 0x1F) as Reg;
       let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
-      let bounded = near.iter().any(|step| {
-         matches!(
-            step.op,
-            Op::Cmp { reg, value } if reg == index && (FORCE_UPDATE..64).contains(&value)
-         )
+      let bound = near.iter().find_map(|step| {
+         match step.op {
+            Op::Cmp { reg, value } if reg == index && value < 64 => Some(value),
+            _ => None,
+         }
       });
       // `lslv` of one by the index, or `lsrv` of the mask by it.
       let Some(shift) = near.iter().position(|step| {
@@ -915,14 +1048,42 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
             })
             .then_some((base, offset))
       });
-      if let (true, Some((base, offset))) = (bounded, check)
-         && base != 31
-         && base != 29
+      let (Some(bound), Some((base, offset))) = (bound, check) else {
+         continue;
+      };
+      if base == 31 || base == 29 {
+         continue;
+      }
+      let mut forced = steps[at..]
+         .windows(2)
+         .filter_map(|pair| {
+            let Op::Cmp { reg, value } = pair[0].op else {
+               return None;
+            };
+            let Native::Arm64(Insn::BCond { cond, target }) = pair[1].native else {
+               return None;
+            };
+            let case = match cond {
+               0 => target,
+               1 => pair[1].at + 4,
+               _ => return None,
+            };
+            (reg == msg && (0x401..=0x401 + bound).contains(&value) && forces(ix, case, proc.end))
+               .then_some(value)
+         })
+         .collect::<Vec<u64>>();
+      forced.sort_unstable();
+      forced.dedup();
+      if let [message] = forced[..]
+         && let (Ok(message), Ok(validation)) = (u32::try_from(message), usize::try_from(offset))
       {
-         found.push(usize::try_from(offset).unwrap_or(usize::MAX));
+         found.push(ForceUpdate {
+            message,
+            validation,
+         });
       }
    }
-   validation_offset(&found)
+   checked(&found)
 }
 
 /// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
@@ -1003,6 +1164,49 @@ pub struct KeystrokeDispatch {
    pub drop_event: usize,
    pub key_down:   KeyDown,
 }
+
+/// The mouse variants of `PlatformInput`, as the dispatcher reads them.
+///
+/// `PlatformInput` keeps its tag in the first `u32` (a key-down is 7), so a
+/// variant's fields sit at the same offsets on every 64-bit target. Measured
+/// on build 2498 (0.1.0.2498) from `Window::dispatch_event`, which copies each
+/// variant's position into the window's mouse position.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerInput {
+   /// `MouseDown` and `MouseUp`: `position` then the `MouseButton` byte.
+   pub down:            u32,
+   pub up:              u32,
+   pub press_position:  usize,
+   pub button:          usize,
+   /// `MouseMove`: `position`.
+   pub moved:           u32,
+   pub move_position:   usize,
+   /// `Scroll`: `delta: ScrollDelta` (a `u32` tag, 0 for pixels, then `x` and
+   /// `y`), `position`, the five modifier bytes, `source` and `touch_phase`.
+   pub scroll:          u32,
+   pub delta:           usize,
+   pub scroll_position: usize,
+   pub source:          usize,
+   pub touch_phase:     usize,
+   /// `MouseButton::Middle`, past the two `Navigate` niches, `Left` and
+   /// `Right`.
+   pub middle:          u8,
+}
+
+pub const POINTER_INPUT: PointerInput = PointerInput {
+   down:            10,
+   up:              11,
+   press_position:  0x08,
+   button:          0x18,
+   moved:           13,
+   move_position:   0x04,
+   scroll:          15,
+   delta:           0x04,
+   scroll_position: 0x10,
+   source:          0x1D,
+   touch_phase:     0x1E,
+   middle:          4,
+};
 
 pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
    let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
@@ -1274,13 +1478,47 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    let calls = frame.calls();
    let (current_view, entity_stack_ptr, entity_stack_len) = current_view_in(ix, &calls)?;
    let composer_window = composer_window(ix, current_view)?;
+   let (_, _, notify) = scheduled_notify(ix, calls)?;
+   Ok(ViewNotify {
+      notify,
+      entity_stack_ptr,
+      entity_stack_len,
+      composer_window,
+   })
+}
+
+/// `Window::on_next_frame` as `request_animation_frame` calls it, with the
+/// closure it queues. GPUI runs queued closures before it draws the frame,
+/// with the window and app it hands input to.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct NextFrame {
+   /// `fn(&Window, generation: u32, idx: u32)`: queues a closure that
+   /// notifies the entity, and wakes the window for another frame.
+   pub schedule:  usize,
+   /// The closure's `call_once(*mut {generation, idx, _}, &mut Window, &mut
+   /// App)`, which calls `App::notify` with the captured entity.
+   pub call_once: usize,
+}
+
+pub fn next_frame(ix: &Index<'_>) -> Found<NextFrame> {
+   let frame = ix.func(super::modal::animation_frame(ix)?)?;
+   let (schedule, call_once, _) = scheduled_notify(ix, frame.calls())?;
+   Ok(NextFrame {
+      schedule,
+      call_once,
+   })
+}
+
+/// The next-frame scheduler among `calls`, its closure's `call_once`, and the
+/// `App::notify` that calls.
+fn scheduled_notify(ix: &Index<'_>, calls: Vec<usize>) -> Found<(usize, usize, usize)> {
    let scheduler = unique(
       calls
          .into_iter()
          .filter(|&callee| super::modal::notifies(ix, callee)),
       "next-frame notification scheduler",
    )?;
-   let notify = unique(
+   let (call_once, notify) = unique(
       ix.func(scheduler)?.loads().into_iter().filter_map(|table| {
          // Rust's FnOnce vtable starts with drop, size, alignment and call_once.
          if ix.image.read_usize(table.checked_add(8)?)? != 12
@@ -1288,16 +1526,12 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
          {
             return None;
          }
-         closure_notify(ix, ix.image.read_usize(table.checked_add(24)?)?)
+         let call_once = ix.image.read_usize(table.checked_add(24)?)?;
+         Some((call_once, closure_notify(ix, call_once)?))
       }),
       "next-frame FnOnce App::notify",
    )?;
-   Ok(ViewNotify {
-      notify,
-      entity_stack_ptr,
-      entity_stack_len,
-      composer_window,
-   })
+   Ok((scheduler, call_once, notify))
 }
 
 pub(super) fn current_view(ix: &Index<'_>) -> Found<usize> {

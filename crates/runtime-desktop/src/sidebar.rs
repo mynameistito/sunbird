@@ -266,10 +266,8 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
    // The channel list subtracts this adjustment from its own rows.
    let extra = if row {
       -rail_width().unwrap_or_default()
-   } else if crate::folder_column::spans() {
-      rail_width().map_or(0.0, |width| width - RAIL_BORDER)
    } else {
-      0.0
+      crate::folder_column::published_width()
    };
    PUBLISHED_EXTRA.store(extra.to_bits(), Ordering::Release);
    if row { width } else { width + extra }

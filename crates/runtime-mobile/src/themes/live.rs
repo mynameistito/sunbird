@@ -117,6 +117,8 @@ struct Live {
    step:    Step,
    /// Tables waiting for the next tick. A newer change replaces them.
    next:    Option<Box<Painted>>,
+   /// Wait for the slider to settle before redrawing mounted views.
+   redraw:  Option<Instant>,
    /// A change since the last start, restart or full redraw did not redraw.
    pending: bool,
    /// Whether the guest's first theme read was checked against the swap.
@@ -141,9 +143,19 @@ fn live() -> MutexGuard<'static, Live> {
 
 /// Shows `painted` from the guest's next dispatch on.
 pub fn show(painted: Painted) {
-   live().next = Some(Box::new(painted));
+   let mut live = live();
+   live.next = Some(Box::new(painted));
+   live.redraw = None;
+   drop(live);
    BUSY.store(true, Ordering::Release);
    crate::bridge::wake();
+}
+
+pub fn redraw_radius() {
+   let at = Instant::now() + Duration::from_millis(300);
+   live().redraw = Some(at);
+   BUSY.store(true, Ordering::Release);
+   wake_at(at);
 }
 
 /// A real `@appearance` the guest is about to handle. A pulse running ends
@@ -171,9 +183,23 @@ pub fn interim(dark: bool) -> bool {
 
 /// A UI batch went to the host. While a step waits, this is the render it
 /// waits for, so the guest is woken to check.
-pub fn rendered() {
+pub fn rendered(tables: &Tables) {
+   // A mode change can render before the next dispatch samples the base.
+   // Keep the real base while a redraw temporarily flips the appearance.
+   if BUSY.load(Ordering::Acquire) && live().interim.is_none() {
+      // SAFETY: Phoenix is paused in its UI batch host call on the guest thread.
+      track_base(unsafe { tables.cell() });
+   }
    if WAKE_ON_RENDER.swap(false, Ordering::AcqRel) {
       crate::bridge::wake();
+   }
+}
+
+fn track_base(cell: Option<Cell>) {
+   if let Some(cell) = cell
+      && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
+   {
+      crate::settings::repaint();
    }
 }
 
@@ -202,21 +228,28 @@ pub fn tick(tables: &Tables) {
          }
       }
    }
-   live.advance(cell, Instant::now(), tables);
+   let now = Instant::now();
+   live.advance(cell, now, tables);
+   if !live.busy()
+      && let Some(at) = live.redraw
+   {
+      if now < at {
+         wake_at(at);
+      } else {
+         live.redraw = None;
+         let painted = Box::new(Base::ALL.map(|base| tables.read(base.index())));
+         live.start(cell, painted, now, tables);
+         crate::settings::repaint();
+      }
+   }
    let busy = live.busy();
    let now_pending = live.pending;
+   BUSY.store(busy || live.redraw.is_some(), Ordering::Release);
    drop(live);
-   if !busy
-      && let Some(cell) = cell
-      && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
-   {
-      // The Themes page says when the theme has no colors for this base.
-      crate::settings::repaint();
-   }
    if !busy {
+      track_base(cell);
       WAKE_ON_RENDER.store(false, Ordering::Release);
    }
-   BUSY.store(busy, Ordering::Release);
    if now_pending != pending {
       // Leaving Sunbird's settings offers the restart, and the Themes page
       // says why it is needed.
@@ -234,6 +267,7 @@ impl Live {
       Self {
          step:    Step::Idle,
          next:    None,
+         redraw:  None,
          pending: false,
          checked: false,
          interim: None,

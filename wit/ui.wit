@@ -127,6 +127,15 @@ interface ui {
       checked: bool,
    }
 
+   /// Swatches for `default` and each preset, then a custom one showing `color` when it is
+   /// neither.
+   record color-swatches {
+      color: rgb,
+      default: rgb,
+      /// Up to 256 preset swatches.
+      presets: list<rgb>,
+   }
+
    /// Discord's text badge, like a "New" tag. `color` fills it, else the theme's color does.
    record badge {
       text: string,
@@ -266,6 +275,18 @@ interface ui {
       create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-badge`.
       update-badge: func(badge: badge) -> result<_, ui-error>;
+      /// Discord's color picker at `color`. Picking sends `input` with the color as `#rrggbb`, and
+      /// the pick stays until the plugin sets another color. Refused like `create-segmented` where
+      /// there is none.
+      create-color-picker: static func(tag: u32, color: rgb) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-color-picker`.
+      update-color-picker: func(color: rgb) -> result<_, ui-error>;
+      /// Discord's color swatches, whose custom swatch opens the color picker in a popout. Picking
+      /// sends `input` like `create-color-picker`. Refused like `create-segmented` where there are
+      /// none.
+      create-color-swatches: static func(tag: u32, swatches: color-swatches) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-color-swatches`.
+      update-color-swatches: func(swatches: color-swatches) -> result<_, ui-error>;
       /// `text` as Discord markup (mentions, emojis, timestamps in the user's time zone and
       /// markdown) drawn like a message, where a click on a user's mention opens their profile.
       /// Refused like `create-segmented` where there is none.
@@ -513,6 +534,11 @@ interface ui {
    add-message-button: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// A row under the statuses in the menu where you set your status (Online, Idle, Do Not
+   /// Disturb, Invisible), which is the account sheet on a phone. Its callbacks are
+   /// `menu-handler`'s, with `user` and your own id. On Desktop only the x86-64 Windows and Linux
+   /// clients have it.
+   add-status-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
    /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
    /// `gif-handler.on-gif-action`. Desktop only.
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
@@ -534,6 +560,10 @@ interface ui {
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
+   /// Starts `gesture` on `message`, as a double tap that returns it does. It runs on the next input
+   /// Discord's window handles, which after a shortcut is its key-up. Desktop only, and `failed`
+   /// for a message Discord hasn't drawn.
+   start-gesture: func(message: snowflake, gesture: gesture) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
@@ -613,7 +643,8 @@ interface ui {
    /// section until the result is dropped. One plugin may own it at a time; returns `refused` if
    /// already claimed. Desktop only.
    set-dm-list: func(layout: dm-list-layout) -> result<dm-list, ui-error>;
-   /// Asks `click-handler.message-clicked` on each single left click on a message. Desktop only.
+   /// Asks `click-handler.message-clicked` on each single left click on a message, which on a
+   /// phone is a tap on it.
    add-message-click: func(tag: u32) -> result<mounted, ui-error>;
    /// What `add-image-lens` starts each press with.
    record image-lens {

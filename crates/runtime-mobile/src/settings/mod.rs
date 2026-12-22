@@ -26,6 +26,7 @@ use std::{
       HashSet,
    },
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       MutexGuard,
@@ -46,10 +47,13 @@ use std::{
 
 pub use haptics::observe_haptic;
 use phoenix_runtime::PluginInfo;
+use phoenix_themes::mobile::{
+   MAX_RADIUS,
+   RADIUS_STEP,
+};
 use phoenix_ui_mobile::{
    Op,
    Props,
-   encode,
 };
 pub use rows::is_radius;
 
@@ -72,7 +76,7 @@ use crate::{
    },
 };
 
-const FIRST_ID: i32 = 0x5000_0000;
+pub const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;
@@ -139,6 +143,15 @@ enum Press {
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
    OpenThemes,
+   /// A pack card: shows pack `index` of [`crate::icons::packs`], or
+   /// Discord's own icons for `None`.
+   SelectIconPack(Option<usize>),
+   /// Imports an icon pack from a file the picker returns.
+   PickIcon,
+   /// A pack's page, by its index in [`crate::icons::packs`].
+   OpenIconPack(usize),
+   /// Deletes a pack by the same index.
+   DeleteIconPack(usize),
    /// A theme's page, by its index in [`crate::themes::looks::list`].
    OpenTheme(usize),
    /// Shows a theme by the same index, or Discord's colors when it is showing.
@@ -172,6 +185,7 @@ enum PageKind {
    DiscordUpdate,
    Themes,
    Theme(usize),
+   IconPack(usize),
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
@@ -181,11 +195,14 @@ enum Job {
    NavigateTo(usize),
    /// A text field's contents after an edit.
    Draft(Field, String),
+   /// File, slider node, and the requested percent (cleared if saving failed).
+   Radius(Arc<str>, i32, Option<u16>),
    Haptic(Box<str>),
    Log,
    /// The file picker's answer, for a plugin or a theme.
    Picked(crate::picker::Picked),
    PickedTheme(crate::picker::Picked),
+   PickedIcon(crate::picker::Picked),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -196,6 +213,7 @@ enum Job {
 enum Import {
    Plugin,
    Theme,
+   Icons,
    Repositories,
 }
 
@@ -211,6 +229,7 @@ enum Field {
    Eval,
    Install,
    ThemeUrl,
+   IconUrl,
    Search(Search),
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
@@ -223,10 +242,11 @@ enum Field {
 }
 
 /// Nodes updated in place, so typing is not interrupted.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Slot {
    Input(Field),
    Log,
+   Radius(Arc<str>),
 }
 
 /// The Sunbird section in the Settings list.
@@ -358,11 +378,15 @@ pub fn start() {
    bridge::install(Box::new(SettingsSink));
    thread::spawn(move || {
       let mut haptics = haptics::Haptics::load();
-      for job in receiver {
-         act(&job, &mut haptics);
+      for mut job in receiver {
+         act(&mut job, &mut haptics);
          let plugins = matches!(
             job,
-            Job::Press(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
+            Job::Press(_)
+            | Job::Picked(_)
+            | Job::PickedTheme(_)
+            | Job::PickedIcon(_)
+            | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
          let ops = {
@@ -385,6 +409,7 @@ pub fn start() {
                      | Field::Install
                      | Field::Repository
                      | Field::ThemeUrl
+                     | Field::IconUrl
                      | Field::Search(_)
                      | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
@@ -402,7 +427,7 @@ pub fn start() {
             }
             ops
          };
-         if !ops.is_empty() && !bridge::apply_ops(&encode(&ops)) {
+         if !ops.is_empty() && !bridge::apply_ops(ops) {
             log::warn!("settings: the UI update did not apply");
          }
       }
@@ -510,6 +535,11 @@ pub fn picked(picked: crate::picker::Picked) {
 /// Hands the file picker's answer for a theme to the worker.
 pub fn picked_theme(picked: crate::picker::Picked) {
    send(Job::PickedTheme(picked));
+}
+
+/// Hands the file picker's answer for an icon pack to the worker.
+pub fn picked_icon(picked: crate::picker::Picked) {
+   send(Job::PickedIcon(picked));
 }
 
 fn send(job: Job) {

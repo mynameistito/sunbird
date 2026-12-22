@@ -317,7 +317,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let sections = crate::located::BUILTIN_SECTIONS
       .get(ix)
       .inspect_err(|err| log::warn!("built-in commands: {err}, so they list as Built-In"))
-      .ok();
+      .ok()
+      .filter(|sections| {
+         let valid = sections_fit(&code, sections);
+         if !valid {
+            log::warn!(
+               "built-in commands: section layout doesn't fit ({sections:x?}), so they list as \
+                Built-In"
+            );
+         }
+         valid
+      });
    let convert = if code.make.slot_x8 {
       crate::sret_wrap(code.make.func)
    } else {
@@ -367,6 +377,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ok_tag,
       shrug: format!("-{kind}"),
    });
+}
+
+/// Whether located section offsets and sizes fit before hooking the `/` list.
+const fn sections_fit(code: &BuiltinCode, sections: &BuiltinSections) -> bool {
+   const MAX_SECTION: usize = 0x200;
+   sections.section_size <= MAX_SECTION
+      && sections.section_size.is_multiple_of(WORD)
+      && sections.commands_at + 4 * WORD <= sections.section_size
+      && sections.name_at + 3 * WORD <= sections.section_size
+      && sections.app_id_at + WORD <= sections.section_size
+      && sections.item_size >= code.command_size + 3 * WORD
 }
 
 /// Why the located layouts don't hold together: every field written or read
@@ -812,7 +833,7 @@ pub fn host_string(text: &str) -> Option<[usize; 3]> {
 /// # Safety
 ///
 /// `at` is a live `String` of Discord's.
-unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
+pub unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
    let (_, Some(dealloc)) = crate::discord::host_allocator() else {
       return false;
    };
@@ -2533,6 +2554,26 @@ mod tests {
          ..layout
       };
       assert!(fits(&table, &code, &run, Some(&wide), Some(&choices)).is_err());
+
+      let valid_sections = BuiltinSections {
+         browse:       callee,
+         typed:        0,
+         typed_args:   1,
+         item_size:    code.command_size + 0x20,
+         section_size: 0x58,
+         builtin_tag:  2,
+         app_tag:      1,
+         app_id_at:    8,
+         name_at:      0x10,
+         commands_at:  0x28,
+      };
+      assert!(sections_fit(&code, &valid_sections));
+      for bad_size in [0x40, 0x54, usize::MAX] {
+         assert!(!sections_fit(&code, &BuiltinSections {
+            section_size: bad_size,
+            ..valid_sections
+         }));
+      }
    }
 
    #[test]

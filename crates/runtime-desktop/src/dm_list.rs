@@ -158,6 +158,32 @@ pub fn build_virtual_rows(raw_ids: &[u64], layout: &DmListLayoutSpec) -> BuiltLi
    BuiltList { ids, rows }
 }
 
+/// Keeps `open` even in a collapsed section: without it Discord jumps to an
+/// end of the list.
+fn keybind_ids(raw_ids: &[u64], layout: &DmListLayoutSpec, open: Option<u64>) -> Vec<u64> {
+   let channels = |layout: &DmListLayoutSpec| {
+      build_virtual_rows(raw_ids, layout)
+         .rows
+         .into_iter()
+         .filter_map(|row| {
+            match row {
+               VirtualRow::Channel { id, .. } => Some(id),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>()
+   };
+   let shown: HashSet<u64> = channels(layout).into_iter().collect();
+   let mut expanded = layout.clone();
+   expanded.dm_section_collapsed = false;
+   for section in &mut expanded.sections {
+      section.collapsed = false;
+   }
+   let mut ids = channels(&expanded);
+   ids.retain(|id| shown.contains(id) || open == Some(*id));
+   ids
+}
+
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    desktop_hooks::install(image, ix);
 }
@@ -294,6 +320,27 @@ mod tests {
          id:         100,
          section_id: None,
       });
+   }
+
+   #[test]
+   fn keybinds_follow_the_list_and_skip_collapsed_sections() {
+      let raw = [1, 2, 3, 4, 5];
+      let sections = |collapsed| {
+         vec![
+            section("closed", &[2, 4], collapsed, DmSectionOrder::Recent),
+            section("open", &[5, 3], false, DmSectionOrder::Custom),
+         ]
+      };
+      let folded = layout(sections(true), true, false);
+      assert_eq!(keybind_ids(&raw, &folded, Some(3)), [5, 3, 1]);
+      assert_eq!(keybind_ids(&raw, &folded, Some(4)), [4, 5, 3, 1]);
+      let dms_folded = layout(sections(false), true, true);
+      assert_eq!(keybind_ids(&raw, &dms_folded, None), [2, 4, 5, 3]);
+      assert_eq!(keybind_ids(&raw, &dms_folded, Some(1)), [2, 4, 5, 3, 1]);
+      assert_eq!(
+         keybind_ids(&raw, &layout(Vec::new(), true, true), Some(2)),
+         [2]
+      );
    }
 
    #[test]

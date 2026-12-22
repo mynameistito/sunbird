@@ -233,7 +233,7 @@ impl RequestChain {
 
 /// Chains matching `onRequest` hooks like [`run_response_chain`].
 fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
-   while !chain.remaining.is_empty() {
+   while !chain.remaining.is_empty() && !chain.verdict.expired() {
       let hook_id = chain.remaining.remove(0);
       let hook = ctx.userdata::<Registry<'js>>().and_then(|registry| {
          let map = registry.request_hooks.borrow();
@@ -268,6 +268,7 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
          continue;
       };
 
+      chain.verdict.before_promise(&chain.body);
       let shared = Arc::new(Mutex::new(Some(chain)));
       let ok_shared = Arc::clone(&shared);
       let ok_plugin = plugin.clone();

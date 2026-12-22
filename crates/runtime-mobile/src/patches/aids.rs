@@ -28,6 +28,10 @@ pub const EXPRESSION_SEARCH: &str = "expression.search";
 /// The expression sheet's GIFs tab, the second of Emoji, GIFs and Stickers.
 pub const GIF_TAB: &str = "xp-tabs-control:segment:1";
 pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
+/// The first and the last status of the account sheet, where you set your
+/// status: one radio each, in one group.
+pub const STATUS_ONLINE: &str = "Online";
+pub const STATUS_INVISIBLE: &str = "Invisible";
 
 /// The part of a message a `message.<part>:<id>` id names.
 #[derive(Clone, Copy, PartialEq, Eq)]

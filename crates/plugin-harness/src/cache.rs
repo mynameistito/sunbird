@@ -147,8 +147,18 @@ pub struct Properties {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct Role {
+   pub id:       String,
+   pub position: i64,
+   /// `0xRRGGBB`, 0 for none.
+   pub color:    u32,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Guild {
    pub properties:   Properties,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub roles:        Vec<Role>,
    pub member_count: u32,
    pub joined_at_ms: u64,
 }

@@ -211,6 +211,16 @@ impl Guest {
       self.register_action(tag, from_wit(target), action)
    }
 
+   /// A row in the menu where you set your status, the account sheet on a
+   /// phone. Its callbacks get the person menu's target and your own id.
+   pub(crate) fn add_status_row(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::Status, action)
+   }
+
    pub(crate) fn add_gif_action(
       &mut self,
       tag: u32,
@@ -641,10 +651,11 @@ const fn from_wit(target: ui::MenuTarget) -> MenuTarget {
 /// `target` as the guest spells it.
 const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
    match target {
-      MenuTarget::User => Some(ui::MenuTarget::User),
+      // The status menu is on yourself.
+      MenuTarget::User | MenuTarget::Status => Some(ui::MenuTarget::User),
       MenuTarget::Channel => Some(ui::MenuTarget::Channel),
       MenuTarget::Guild => Some(ui::MenuTarget::Guild),
-      MenuTarget::Message | MenuTarget::MessageToolbar => None,
+      MenuTarget::Message | MenuTarget::MessageToolbar | MenuTarget::Folder => None,
    }
 }
 

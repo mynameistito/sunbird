@@ -321,16 +321,6 @@ scenario!(a_click_on_a_hidden_message_shows_its_media, |app| {
       .expect("Discord takes the message");
    let hidden = Message::new(900).in_channel(500).saying("look");
 
-   if matches!(app.host(), Host::Android | Host::Ios) {
-      assert!(!app.click(&hidden, HeldKeys::default()));
-      assert!(app.action_labeled("Show media").shown_on(&hidden));
-      assert!(
-         app.decorations(Decoration::MessageContent, 900)[0]
-            .text()
-            .contains("message menu")
-      );
-      return;
-   }
    assert!(app.click(&hidden, HeldKeys::default()));
 
    let shown = app.edited().expect("the media comes back");

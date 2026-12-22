@@ -135,6 +135,33 @@ enum Scale {
 }
 
 impl Scale {
+   /// # Safety
+   ///
+   /// `scale` holds the functions and settings the locator found on this
+   /// build.
+   unsafe fn typed(scale: header::Scale) -> Self {
+      // SAFETY: decoded from Discord's own calls with these signatures: a
+      // float, or nothing and a setting's address.
+      unsafe {
+         match scale {
+            header::Scale::Call(scale) => Self::Call(std::mem::transmute::<usize, ScaleFn>(scale)),
+            header::Scale::Inline {
+               skip_second,
+               read,
+               first,
+               second,
+            } => {
+               Self::Inline {
+                  skip_second: std::mem::transmute::<usize, SkipFn>(skip_second),
+                  read: std::mem::transmute::<usize, ReadFn>(read),
+                  first,
+                  second,
+               }
+            },
+         }
+      }
+   }
+
    /// `px` at Discord's zoom, as the name's own line height gets it.
    ///
    /// # Safety
@@ -228,6 +255,31 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
 }
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
+
+/// The name style's scale, which Discord gives its chrome too: px times the
+/// zoom, without the chat font size the rem size also carries.
+static CHROME: OnceLock<Scale> = OnceLock::new();
+
+/// Takes the name style's scale for [`chrome_px`], where it is found.
+#[cfg(x86_desktop)]
+pub fn locate_chrome_scale(ix: &crate::located::LazyIndex<'_>) {
+   if let Ok(style) = crate::located::NAME_STYLE.get(ix) {
+      // SAFETY: the locator found the style's scale on this build.
+      let _ = CHROME.set(unsafe { Scale::typed(style.scale) });
+   }
+}
+
+/// Takes the name style's scale for [`chrome_px`], where it is found.
+#[cfg(not(x86_desktop))]
+pub const fn locate_chrome_scale(_: &crate::located::LazyIndex<'_>) {}
+
+/// `px` at Discord's zoom as its chrome draws it, or as is where the scale was
+/// not found. Only the UI thread may call it, from a render.
+pub fn chrome_px(px: f32) -> f32 {
+   // SAFETY: called from a render on the UI thread, as Discord's own renders
+   // call the scale.
+   CHROME.get().map_or(px, |scale| unsafe { scale.apply(px) })
+}
 
 /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
 /// the color.
@@ -434,24 +486,7 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
             NameStyle {
                typography:  std::mem::transmute::<usize, TypographyFn>(style.typography),
                style:       style.style,
-               scale:       match style.scale {
-                  header::Scale::Call(scale) => {
-                     Scale::Call(std::mem::transmute::<usize, ScaleFn>(scale))
-                  },
-                  header::Scale::Inline {
-                     skip_second,
-                     read,
-                     first,
-                     second,
-                  } => {
-                     Scale::Inline {
-                        skip_second: std::mem::transmute::<usize, SkipFn>(skip_second),
-                        read: std::mem::transmute::<usize, ReadFn>(read),
-                        first,
-                        second,
-                     }
-                  },
-               },
+               scale:       Scale::typed(style.scale),
                line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
                height:      style.height,
             }
@@ -553,9 +588,15 @@ fn resolver() -> &'static mpsc::Sender<u64> {
 static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
 
+/// Whether a wasm plugin draws on messages where their header takes it.
+fn wasm_in_headers() -> bool {
+   phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+      || phoenix_runtime::wasm_decorates(Decoration::MessageMark)
+}
+
 /// Whether anything draws in message headers.
 fn active() -> bool {
-   HEADERS.active() || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+   HEADERS.active() || wasm_in_headers()
 }
 
 /// Whether `message_id`'s header rendered, which takes its `message-header`
@@ -580,7 +621,7 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    } else {
       Vec::new()
    };
-   if phoenix_runtime::wasm_decorates(Decoration::MessageHeader) {
+   if wasm_in_headers() {
       if !has_header(message_id)
          && let Ok(mut seen) = WITH_HEADER.write()
       {

@@ -83,12 +83,8 @@ pub fn dm_list(ix: &Index<'_>) -> Found<DmList> {
          sync_calls.len()
       ));
    };
-   let prefetch_return = sync_fn
-      .steps()
-      .iter()
-      .find(|step| step.at == prefetch_call)
-      .map(|step| step.at + usize::from(step.len))
-      .ok_or("dm sync_list prefetch call not decoded")?;
+   let prefetch_return =
+      return_of(&sync_fn, prefetch_call).ok_or("dm sync_list prefetch call not decoded")?;
 
    let (top_height, top_nav_len, top_has_req) = find_top_height(ix, &render_fn)?;
    let row_height = find_row_height(ix, top_height, render_item, (top_nav_len, top_has_req))?;
@@ -133,6 +129,34 @@ pub fn dm_list(ix: &Index<'_>) -> Found<DmList> {
       top_nav_len,
       top_has_req,
    })
+}
+
+/// Where the DM navigation keybinds' `private_channel_ids` call returns to.
+pub fn keybind_return(ix: &Index<'_>, private_channel_ids: usize) -> Found<usize> {
+   // 0.1.0.2498 has it in `nav/mod.rs`.
+   let mut returns: Vec<usize> = ["keybind_nav.rs", "discord-desktop/src/nav/mod.rs"]
+      .into_iter()
+      .flat_map(|file| ix.source(file))
+      .flat_map(|func| {
+         func
+            .calls_at()
+            .into_iter()
+            .filter(|&(_, callee)| callee == private_channel_ids)
+            .filter_map(|(site, _)| return_of(&func, site))
+            .collect::<Vec<_>>()
+      })
+      .collect();
+   returns.sort_unstable();
+   returns.dedup();
+   one("dm keybind private_channel_ids call", &returns)
+}
+
+fn return_of(func: &Func<'_>, site: usize) -> Option<usize> {
+   func
+      .steps()
+      .iter()
+      .find(|step| step.at == site && matches!(step.op, Op::Call(_)))
+      .map(|step| step.at + usize::from(step.len))
 }
 
 fn check_callers(

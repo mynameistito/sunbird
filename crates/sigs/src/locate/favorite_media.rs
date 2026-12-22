@@ -1100,27 +1100,12 @@ pub struct PosterStar {
    pub context:      PosterContext,
 }
 
-/// How the runtime makes a keyed component around the closure in `rc`,
-/// holding `node` as its fallback.
+/// `(out, key, len, rc, vtable, fallback) -> out`. When the constructor
+/// takes a fallback by address, its second word holds the boxed node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum PosterComponent {
-   /// `(out, key, len, rc, vtable, node) -> out`.
-   Str(usize),
-   /// `key(&mut id, key, len)`, then `component(out, &id, rc, vtable, node)
-   /// -> out`, which moves the id. 101557 inlines the `&str` constructor on
-   /// Windows and macOS.
-   Id {
-      key:       usize,
-      component: usize,
-   },
-   /// `(out, key, len, rc, vtable, &fallback) -> out`, the fallback an enum
-   /// of up to `size` bytes whose variant `tag` holds the node boxed at +8
-   /// (101557 on macOS).
-   Fallback {
-      component: usize,
-      tag:       u64,
-      size:      usize,
-   },
+pub struct PosterComponent {
+   pub build:   usize,
+   pub box_tag: Option<u64>,
 }
 
 /// How a poster's star keeps the accessory context the renderer was given.
@@ -1134,13 +1119,19 @@ pub enum PosterContext {
       size:  usize,
    },
    /// A `&dyn _` at `data`, its vtable in the next word, whose method at
-   /// `method` returns the accessory context as a new `Rc<dyn _>` that
-   /// `drop(&mut rc)` releases (101321).
+   /// `method` returns an owned `Rc<dyn _>`. From 101652 the video closure
+   /// decrements the strong count itself and calls only `Rc::drop_slow`.
    Shared {
       data:   usize,
       method: usize,
-      drop:   usize,
+      drop:   RcDrop,
    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RcDrop {
+   Full(usize),
+   Last(usize),
 }
 
 /// [`FavoriteMedia::poster`] with why it is `None`, for `sigscan check`.
@@ -1206,7 +1197,7 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
          PosterContext::Shared {
             data,
             method,
-            drop: context_drop(ix, vtable, context)?,
+            drop: rc_drop(ix, abi, context_drop(ix, vtable, context)?)?,
          }
       },
    };
@@ -1586,13 +1577,10 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<PosterCompone
             .any(|c| c.int(0) == Some(Val::Imm(8)))
       })
    };
-   let mut found = ix
-      .call_sites(element)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|f| f.start != keyed)
-      .filter(|f| {
-         let mut calls = returning_calls(*f);
+   let siblings = ix.funcs(ix.call_sites(element)).filter(|f| f.start != keyed);
+   if let Some(build) = siblings.iter()
+      .filter(|&&f| {
+         let mut calls = returning_calls(f);
          calls.sort_unstable();
          calls.dedup();
          calls.len() == 3
@@ -1604,15 +1592,29 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<PosterCompone
                .is_some_and(|&boxer| boxes_node(boxer))
       })
       .map(|f| f.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   if let Some(start) = found.into_iter().min_by_key(|&start| start.abs_diff(keyed)) {
-      return Ok(PosterComponent::Str(start));
+      .min_by_key(|&start| start.abs_diff(keyed))
+   {
+      return Ok(PosterComponent { build, box_tag: None });
    }
-   id_component(ix, abi, keyed, element)
-      .map(|component| PosterComponent::Id { key, component })
-      .or_else(|err| fallback_component(ix, abi, (keyed, key, element)).map_err(|_| err))
+   // Windows 101652 passes the fallback straight through to the element
+   // helper. Its sibling taking a prepared id has a caller that boxes a node.
+   let forwards = |f, arg| {
+      Body::new(ix, abi, f).is_some_and(|body| {
+         body.flow(ix).calls.iter().any(|c| {
+            c.target == Some(element) && c.int(1) == Some(Val::Arg(arg))
+         })
+      })
+   };
+   if forwards(ix.func(keyed)?, 5)
+      && let Ok(id) = siblings.filter(|f| forwards(*f, 4)).one("id component constructor")
+      && let Ok(tag) = fallback_tag(ix, abi, [id], 4)
+   {
+      return Ok(PosterComponent {
+         build: keyed,
+         box_tag: Some(tag),
+      });
+   }
+   fallback_component(ix, abi, (keyed, key, element))
 }
 
 /// The keyed constructor's sibling that makes the key from its second and
@@ -1624,23 +1626,14 @@ fn fallback_component(
    (keyed, key, element): (usize, usize, usize),
 ) -> Found<PosterComponent> {
    const FALLBACK: usize = 5;
-   let mut found = ix
-      .call_sites(key)
+   let sized = ix
+      .funcs(ix.call_sites(key))
       .into_iter()
-      .filter_map(|site| ix.function(site))
-      .map(|f| f.start)
-      .filter(|&start| start != keyed)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   let sized = found
-      .into_iter()
-      .filter_map(|start| {
-         let flow = Body::at(ix, abi, start)?.flow(ix);
+      .filter(|f| f.start != keyed)
+      .filter_map(|f| {
+         let flow = Body::new(ix, abi, f)?.flow(ix);
          let makes_key = flow.calls.first().is_some_and(|c| {
-            c.target == Some(key)
-               && c.int(1) == Some(Val::Arg(1))
-               && c.int(2) == Some(Val::Arg(2))
+            c.target == Some(key) && c.int(1) == Some(Val::Arg(1)) && c.int(2) == Some(Val::Arg(2))
          });
          let size = flow.calls.iter().find_map(|c| {
             match (c.int(1), c.int(2)) {
@@ -1649,84 +1642,54 @@ fn fallback_component(
             }
          })?;
          let builds = flow.calls.iter().any(|c| c.target == Some(element));
-         (makes_key && builds && size <= POSTER_ELEMENT_CAP).then_some((start, size))
+         (makes_key && builds && size <= POSTER_ELEMENT_CAP).then_some(f.start)
       })
       .collect();
-   let (component, size) = only(sized, "fallback component constructors")?;
-   Ok(PosterComponent::Fallback {
-      component,
-      tag: fallback_tag(ix, abi, component)?,
-      size,
+   let build = only(sized, "fallback component constructors")?;
+   Ok(PosterComponent {
+      build,
+      box_tag: Some(fallback_tag(ix, abi, ix.func(build)?.callers(), FALLBACK)?),
    })
 }
 
-/// The variant that boxes a node, as callers of `component`'s wrappers fill
-/// it: the tag they write at the start of the fallback they pass.
-fn fallback_tag(ix: &Index<'_>, abi: Abi, component: usize) -> Found<u64> {
-   const FALLBACK: usize = 5;
-   let starts = |callee: usize| {
-      let mut starts = ix
-         .call_sites(callee)
-         .into_iter()
-         .filter_map(|site| ix.function(site))
-         .map(|f| f.start)
-         .collect::<Vec<_>>();
-      starts.sort_unstable();
-      starts.dedup();
-      starts
-   };
+/// The tag written at the start of the fallback. Windows passes it directly
+/// to the id constructor, macOS through a wrapper around the str constructor.
+fn fallback_tag<'a>(
+   ix: &Index<'_>,
+   abi: Abi,
+   callees: impl IntoIterator<Item = Func<'a>>,
+   argument: usize,
+) -> Found<u64> {
    let mut tags = Vec::new();
-   for wrapper in starts(component) {
-      for caller in starts(wrapper) {
-         let Some(body) = Body::at(ix, abi, caller) else {
+   for callee in callees {
+      for caller in callee.callers() {
+         let Some(body) = Body::new(ix, abi, caller) else {
             continue;
          };
          let flow = body.flow(ix);
-         for call in flow.calls.iter().filter(|c| c.target == Some(wrapper)) {
-            let Some(Val::Frame(slot)) = call.int(FALLBACK) else {
+         for call in flow.calls.iter().filter(|c| c.target == Some(callee.start)) {
+            let Some(Val::Frame(slot)) = call.int(argument) else {
                continue;
             };
-            tags.extend(flow.fills.iter().filter_map(|fill| {
-               match fill.value {
-                  Val::Imm(tag) if fill.slot == slot && fill.size == 8 => Some(tag),
-                  _ => None,
-               }
-            }));
+            // 101652 reuses the same frame slot for other values. Only the
+            // last write before this call describes its fallback.
+            if let Some(fill) = flow
+               .fills
+               .iter()
+               .rev()
+               .find(|f| f.index < call.index && f.slot == slot)
+               && fill.size == 8
+               && let Val::Imm(tag) = fill.value
+            {
+               tags.push(tag);
+            }
          }
       }
    }
-   tags.sort_unstable();
-   tags.dedup();
    only(tags, "boxed node fallback tags")
 }
 
-/// The sibling taking the key already made, `(out, &id, rc, vtable, node)`:
-/// it hands its fifth argument, the node, straight to the element helper.
-fn id_component(ix: &Index<'_>, abi: Abi, keyed: usize, element: usize) -> Found<usize> {
-   const NODE: usize = 4;
-   let mut found = ix
-      .call_sites(element)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|f| f.start != keyed)
-      .map(|f| f.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   found.retain(|&start| {
-      Body::at(ix, abi, start).is_some_and(|body| {
-         body
-            .flow(ix)
-            .calls
-            .iter()
-            .any(|c| c.target == Some(element) && c.int(1) == Some(Val::Arg(NODE)))
-      })
-   });
-   only(found, "node component constructors")
-}
-
-/// The closure's drop releases the component's accessory context with
-/// `drop(&mut self.context)`.
+/// The closure's drop passes the address of the component's accessory context.
 fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
    const RBP: Reg = 5;
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
@@ -1753,6 +1716,32 @@ fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
       })
       .collect();
    only(found, "accessory context drops")
+}
+
+/// A full drop decrements the count through the first word of the Rc. The
+/// last-owner helper reads the vtable alongside it to destroy the value.
+fn rc_drop(ix: &Index<'_>, abi: Abi, target: usize) -> Found<RcDrop> {
+   let bytes = ix.image.read(target, 48).ok_or("unreadable Rc drop")?;
+   let mut code = iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE).into_iter();
+   let accesses = |i: &Instruction, base, offset| {
+      i.memory_base() == base
+         && i.memory_index() == Register::None
+         && i.memory_displacement64() == offset
+   };
+   let load = |i: &Instruction, offset| {
+      i.code() == iced_x86::Code::Mov_r64_rm64 && accesses(i, abi.reg(0), offset)
+   };
+   if let Some(ptr) = code.by_ref().take(8).find(|i| load(i, 0))
+      && let Some(next) = code.next()
+   {
+      if next.code() == iced_x86::Code::Dec_rm64 && accesses(&next, ptr.op0_register(), 0) {
+         return Ok(RcDrop::Full(target));
+      }
+      if load(&next, 8) {
+         return Ok(RcDrop::Last(target));
+      }
+   }
+   Err("unknown accessory Rc drop".to_owned())
 }
 
 /// The push boxes the component by copying it whole with `rep movsb` in its
@@ -1852,9 +1841,41 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 #[cfg(test)]
 mod tests {
    use super::{
+      Abi,
+      fallback_tag,
       gif_size,
       validate_ranges,
    };
+   use crate::index::{
+      Index,
+      Isa,
+      test_image::{
+         BASE,
+         macho,
+      },
+   };
+
+   #[test]
+   fn id_constructor_takes_the_tagged_fallback_in_its_fifth_argument() {
+      let find = |argument| {
+         let code = vec![
+            0xC3, // constructor
+            0x48, 0x83, 0xEC, 0x48, // sub rsp, 72
+            0x48, 0x8D, 0x44, 0x24, 0x30, // lea rax, [rsp+48]
+            0x48, 0x89, 0x44, 0x24, argument, // pass the fallback by address
+            0x48, 0xC7, 0x00, 2, 0, 0, 0, // previous slot use
+            0x48, 0xC7, 0x00, 7, 0, 0, 0, // fallback tag
+            0xE8, 0xDE, 0xFF, 0xFF, 0xFF, // call constructor
+            0x48, 0xC7, 0x44, 0x24, 0x30, 9, 0, 0, 0, // later slot use
+            0x48, 0x83, 0xC4, 0x48, 0xC3,
+         ];
+         let image = macho(code, &[1, 1]);
+         let ix = Index::new(&image, Isa::X86_64 { win64: true });
+         fallback_tag(&ix, Abi::of(ix.isa).unwrap(), [ix.func(BASE).unwrap()], 4)
+      };
+      assert_eq!(find(0x20), Ok(7));
+      assert!(find(0x28).is_err());
+   }
 
    #[test]
    fn media_fields_cannot_overlap_or_leave_the_allocation() {

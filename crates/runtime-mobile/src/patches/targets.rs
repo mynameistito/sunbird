@@ -45,6 +45,9 @@ pub enum Target {
    Content,
    /// After a message's timestamp.
    Timestamp,
+   /// A message's mark: after its timestamp, or without a header, in the
+   /// gutter at the side of its text.
+   Mark,
    /// The message long-press menu, above Delete.
    Action,
    /// The first rows of the message long-press menu.
@@ -69,14 +72,17 @@ pub enum Target {
    Author,
    /// The expression sheet's search row, shown only on its GIFs tab.
    GifPicker,
+   /// The account sheet, where you set your status, under its statuses.
+   Status,
 }
 
 impl Target {
-   pub const ALL: [Self; 15] = [
+   pub const ALL: [Self; 17] = [
       Self::Header,
       Self::Composer,
       Self::Content,
       Self::Timestamp,
+      Self::Mark,
       Self::Action,
       Self::ActionTop,
       Self::ChannelAction,
@@ -88,6 +94,7 @@ impl Target {
       Self::Member,
       Self::Author,
       Self::GifPicker,
+      Self::Status,
    ];
 
    /// The target whose contributions this one draws.
@@ -105,6 +112,12 @@ impl Target {
          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
+         Self::Mark => {
+            matches!(
+               message_part(aid),
+               Some((MessagePart::Timestamp | MessagePart::Content, _))
+            )
+         },
          Self::Action | Self::ActionTop => aid == aids::MESSAGE_ACTIONS,
          // Discord names nothing in this menu, so its sheet is the anchor.
          Self::ChannelAction => aid.is_empty(),
@@ -118,6 +131,7 @@ impl Target {
          },
          Self::Author => matches!(message_part(aid), Some((MessagePart::Author, _))),
          Self::GifPicker => aid == aids::EXPRESSION_SEARCH,
+         Self::Status => aid == aids::STATUS_INVISIBLE,
       }
    }
 
@@ -145,6 +159,7 @@ impl Target {
                place:  Place::Message(message_part(aid)?.1.to_owned()),
             })
          },
+         Self::Mark => place_mark(mirror, id, aid),
          Self::Action => {
             let groups = *mirror.kids(id).last()?;
             let delete = mirror.kids(groups).iter().copied().find(|group| {
@@ -215,6 +230,7 @@ impl Target {
                place:  Place::Screen,
             })
          },
+         Self::Status => after(mirror, statuses(mirror, id)?, Place::Screen),
       }
    }
 
@@ -246,12 +262,19 @@ impl Target {
          self,
          Self::Content
             | Self::Timestamp
+            | Self::Mark
             | Self::Profile
             | Self::ProfileName
             | Self::TabPage
             | Self::Member
             | Self::Author
       )
+   }
+
+   /// Whether this target is a sheet, drawn anew each time it opens, about
+   /// something that may have changed since it was last open.
+   pub const fn reopens(self) -> bool {
+      matches!(self, Self::Action | Self::ActionTop | Self::Status)
    }
 
    /// The name in DM row `id` when it stretches across its row, as it does
@@ -344,6 +367,23 @@ fn channel_groups(mirror: &Mirror, sheet: i32) -> Option<i32> {
 fn server_groups(mirror: &Mirror, button: i32) -> Option<i32> {
    let header = mirror.parent(mirror.parent(mirror.parent(button)?)?)?;
    after(mirror, header, Place::Screen)?.before
+}
+
+/// The account sheet's section of statuses, which holds status row `id`:
+/// `sections > [section > [header, frame > group > [status, divider, …]],
+/// …]`. Another list's row with that id has no Online beside it, or sits in
+/// another shape.
+fn statuses(mirror: &Mirror, id: i32) -> Option<i32> {
+   let group = mirror.parent(id)?;
+   mirror
+      .kids(group)
+      .iter()
+      .find(|row| mirror.accessibility_id(**row) == Some(aids::STATUS_ONLINE))?;
+   let section = mirror.parent(mirror.parent(group)?)?;
+   let [header, _] = mirror.kids(section) else {
+      return None;
+   };
+   (mirror.kind(*header) == Some(&ViewKind::Text)).then_some(section)
 }
 
 /// Right after `node`, among its siblings.
@@ -505,6 +545,7 @@ impl Templates {
             color: None,
             tint:  None,
             icons: Vec::new(),
+            icon_tint: None,
          });
          head.set(Prop::MARGIN, Some(Value::Rect([4.0, 0.0, 4.0, 8.0])));
          head.set(prop!("fontWeight"), Some(Value::I32(700)));
@@ -647,6 +688,7 @@ impl Templates {
 
    /// The nodes `contributions` draw at `place`. `outcome` answers what
    /// plugins already evaluated there, `None` while it is pending.
+   #[expect(clippy::too_many_lines, reason = "one arm per target")]
    pub fn draw(
       &self,
       target: Target,
@@ -678,7 +720,8 @@ impl Templates {
                })
                .collect()
          },
-         Target::Action | Target::ChannelAction => {
+         Target::Mark => marks(contributions, outcome),
+         Target::Action | Target::ChannelAction | Target::Status => {
             self.group(Self::action_rows(contributions, place, outcome))
          },
          Target::ServerAction => {
@@ -741,6 +784,7 @@ impl Templates {
                      color: None,
                      tint:  None,
                      icons: Vec::new(),
+                     icon_tint: None,
                   });
                   head.set(
                      Prop::ACCESSIBILITY_LABEL,
@@ -1045,6 +1089,60 @@ fn decoration(rendered: &Rendered, text: bool) -> Option<Draft> {
    Some(row)
 }
 
+/// Where a message's mark goes for the anchor `id`: after its timestamp, or
+/// in the gutter beside its text where the row has no header.
+fn place_mark(mirror: &Mirror, id: i32, aid: &str) -> Option<Placement> {
+   let (part, message) = message_part(aid)?;
+   let place = Place::Message(message.to_owned());
+   if part == MessagePart::Timestamp {
+      return Some(Placement {
+         parent: mirror.parent(id)?,
+         before: None,
+         place,
+      });
+   }
+   // `row > [gutter, column > [content]]`, where a row with a header has the
+   // avatar, and its mark after the timestamp.
+   let column = mirror.parent(id)?;
+   let gutter = *mirror.kids(mirror.parent(column)?).first()?;
+   (gutter != column
+      && mirror.kind(gutter) == Some(&ViewKind::View)
+      && mirror.accessibility_id(gutter).is_none()
+      && mirror.kids(gutter).is_empty())
+   .then_some(Placement {
+      parent: gutter,
+      before: None,
+      place,
+   })
+}
+
+/// The marks `contributions` draw on a message.
+fn marks(
+   contributions: &[&Contribution],
+   outcome: &impl Fn(&Contribution) -> Option<Outcome>,
+) -> Vec<Draft> {
+   contributions
+      .iter()
+      .filter_map(|contribution| {
+         let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
+            return None;
+         };
+         mark(&rendered)
+      })
+      .collect()
+}
+
+/// A message's mark: its icons, filled with its color.
+fn mark(rendered: &Rendered) -> Option<Draft> {
+   let mut row = decoration(rendered, false)?;
+   if let Some(tint) = rendered.icon_tint {
+      for icon in &mut row.kids {
+         icon.set(Prop::TINT, Some(Value::I64(tint)));
+      }
+   }
+   Some(row)
+}
+
 pub fn text(props: &Props, rendered: &Rendered) -> Draft {
    let mut node = Draft {
       kind:  ViewKind::Text,
@@ -1248,5 +1346,110 @@ mod tests {
          .unwrap();
       assert_eq!(nitro_member.parent, 43);
       assert_eq!(nitro_member.before, Some(47));
+   }
+
+   #[test]
+   fn places_rows_under_the_statuses_of_the_account_sheet() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         view(1),
+         // sections > [section > [header, frame > group > [online, divider,
+         // invisible]], accounts]
+         view(10),
+         view(11),
+         create(12, ViewKind::Text, None),
+         view(13),
+         view(14),
+         create(15, ViewKind::View, Some(aids::STATUS_ONLINE)),
+         view(16),
+         create(17, ViewKind::View, Some(aids::STATUS_INVISIBLE)),
+         view(18),
+         kids(14, &[15, 16, 17]),
+         kids(13, &[14]),
+         kids(11, &[12, 13]),
+         kids(10, &[11, 18]),
+         // Another list with a row of the same id, and no Online beside it.
+         view(20),
+         view(21),
+         create(22, ViewKind::Text, None),
+         view(23),
+         view(24),
+         create(25, ViewKind::View, Some(aids::STATUS_INVISIBLE)),
+         kids(24, &[25]),
+         kids(23, &[24]),
+         kids(21, &[22, 23]),
+         kids(20, &[21]),
+         kids(1, &[10, 20]),
+      ];
+      mirror.apply(&ops, true);
+      let seen = Seen::default();
+
+      assert!(Target::Status.matches(aids::STATUS_INVISIBLE));
+      assert!(!Target::Status.matches(aids::STATUS_ONLINE));
+      let placed = Target::Status
+         .place(&mirror, 17, aids::STATUS_INVISIBLE, &seen)
+         .unwrap();
+      assert_eq!(placed.parent, 10);
+      assert_eq!(placed.before, Some(18));
+      assert_eq!(placed.place, Place::Screen);
+      assert!(
+         Target::Status
+            .place(&mirror, 25, aids::STATUS_INVISIBLE, &seen)
+            .is_none()
+      );
+   }
+
+   #[test]
+   fn places_a_mark_after_the_timestamp_or_in_the_gutter() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         create(1, ViewKind::View, None),
+         // With a header:
+         // row > [avatar > [image], column > [line > [name, time], content]]
+         create(10, ViewKind::View, None),
+         create(11, ViewKind::View, Some("message.avatar:100000000000000001")),
+         create(12, ViewKind::Image, None),
+         create(13, ViewKind::View, None),
+         create(14, ViewKind::View, None),
+         create(15, ViewKind::Text, Some("message.author:100000000000000001")),
+         create(16, ViewKind::Text, Some("message.timestamp:100000000000000001")),
+         create(17, ViewKind::View, Some("message.content:100000000000000001")),
+         kids(10, &[11, 13]),
+         kids(11, &[12]),
+         kids(13, &[14, 17]),
+         kids(14, &[15, 16]),
+         // Without one: row > [gutter, column > [content]]
+         create(20, ViewKind::View, None),
+         create(21, ViewKind::View, None),
+         create(22, ViewKind::View, None),
+         create(23, ViewKind::View, Some("message.content:100000000000000002")),
+         kids(20, &[21, 22]),
+         kids(22, &[23]),
+         kids(1, &[10, 20]),
+      ];
+      mirror.apply(&ops, true);
+      let seen = Seen::default();
+
+      let header = Target::Mark
+         .place(&mirror, 16, "message.timestamp:100000000000000001", &seen)
+         .unwrap();
+      assert_eq!(header.parent, 14);
+      assert_eq!(header.before, None);
+      assert_eq!(header.place, Place::Message("100000000000000001".to_owned()));
+      // Its content draws no second mark.
+      assert!(
+         Target::Mark
+            .place(&mirror, 17, "message.content:100000000000000001", &seen)
+            .is_none()
+      );
+
+      let gutter = Target::Mark
+         .place(&mirror, 23, "message.content:100000000000000002", &seen)
+         .unwrap();
+      assert_eq!(gutter.parent, 21);
+      assert_eq!(gutter.before, None);
+      assert_eq!(gutter.place, Place::Message("100000000000000002".to_owned()));
    }
 }
