@@ -561,20 +561,11 @@ impl ChannelLabel {
          *slot = Self::request(Arc::downgrade(&label)).then(|| label.clone());
          label
       });
-      let mut details = label
+      label
          .details
          .lock()
          .unwrap_or_else(std::sync::PoisonError::into_inner)
-         .clone();
-      if details.name.is_empty() {
-         let kind = if card.guild.is_some() {
-            "Channel"
-         } else {
-            "DM"
-         };
-         details.name = format!("{kind} {}", card.channel);
-      }
-      details
+         .clone()
    }
 
    fn request(label: Weak<Self>) -> bool {
@@ -643,12 +634,15 @@ impl ChannelLabel {
 }
 
 const DETAILS_SQL: &str = r"
-   SELECT json_extract(CAST(c.v AS TEXT), '$.name') AS channel,
+   SELECT coalesce(nullif(trim(json_extract(CAST(c.v AS TEXT), '$.name')), ''),
+                   CASE WHEN ?2 = '00000000000000000000' AND c.k IS NOT NULL
+                        THEN 'Private call' END) AS channel,
           json_extract(CAST(g.v AS TEXT), '$.properties.name') AS guild,
           json_extract(CAST(g.v AS TEXT), '$.properties.icon') AS icon,
           ids.value AS user_id,
           json_extract(CAST(u.v AS TEXT), '$.avatar') AS avatar,
-          json_extract(CAST(m.v AS TEXT), '$.avatar') AS member_avatar, u.k AS cached_user
+          json_extract(CAST(m.v AS TEXT), '$.avatar') AS member_avatar,
+          u.k AS cached_user, m.k AS cached_member
    FROM json_each(?3) ids
    LEFT JOIN channels c ON c.k = ?1
    LEFT JOIN guilds g ON g.k = ?2
@@ -704,12 +698,13 @@ fn details_from_rows(guild: Option<u64>, rows: &phoenix_runtime::store::Rows) ->
       portraits:     HashMap::new(),
    };
    for row in &rows.rows {
-      let [_, _, _, user, global, member, cached_user] = row.as_slice() else {
+      let [_, _, _, user, global, member, cached_user, cached_member] = row.as_slice() else {
          continue;
       };
       // A null avatar on an existing user is a real default picture.
-      // A missing user row may still be arriving from the gateway.
-      data.missing_users |= cached_user.text().is_none();
+      // A server portrait may arrive after the global user.
+      data.missing_users |= cached_user.text().is_none()
+         || (guild.is_some() && cached_member.text().is_none());
       let Some(id) = user.text().and_then(|s| s.parse::<u64>().ok()) else {
          continue;
       };
@@ -871,6 +866,12 @@ fn speaker_icon(row: &mut RawDiv, size: f32, tint: [f32; 4]) {
 }
 
 fn breadcrumb(card: &VoicePreview, details: &Details) -> Option<RawDiv> {
+   if details.name.is_empty() {
+      LINK.set(None);
+      let kind = if card.guild.is_some() { "Channel" } else { "DM" };
+      let text = color_to_hsla(sunbird_palette().text, None);
+      return gpui::text_line(&format!("{kind} {}", card.channel), text, 13.0, Some(600.0));
+   }
    let wrapper = gpui::h_row(0.0, false)?;
    let mut link = gpui::h_row(3.0, false)?;
    let tint = if color_to_hsla(sunbird_palette().bg_surface, None)[2] < 0.5 {
@@ -1192,7 +1193,7 @@ mod tests {
    #[test]
    fn channel_links_preserve_the_call_context() {
       let preview = speaker();
-      assert_eq!(super::ChannelLabel::display(&preview).name, "Channel 41");
+      assert_eq!(super::ChannelLabel::display(&preview).name, "");
       let mut card = (*preview).clone();
       assert_eq!(link(&card), "discord://-/channels/22/41");
       let token = super::Destination::bind(&card);
@@ -1241,9 +1242,10 @@ mod tests {
             Cell::Text(hash.into()),
             member,
             Cell::Text(id.into()),
+            Cell::Text(id.into()),
          ]
       };
-      let rows = Rows {
+      let mut rows = Rows {
          columns: [
             "channel",
             "guild",
@@ -1252,6 +1254,7 @@ mod tests {
             "avatar",
             "member_avatar",
             "cached_user",
+            "cached_member",
          ]
          .map(str::to_owned)
          .to_vec(),
@@ -1261,6 +1264,14 @@ mod tests {
             row("3", Cell::Text("../invalid".into())),
          ],
       };
+      // A late member row should replace the temporary global picture.
+      let present = std::mem::replace(&mut rows.rows[0], row("1", Cell::Null));
+      rows.rows[0][7] = Cell::Null;
+      let pending = super::details_from_rows(Some(22), &rows);
+      assert!(pending.missing_users);
+      assert_eq!(pending.portraits[&1], avatar(1, Some(hash)));
+      assert!(!super::details_from_rows(None, &rows).missing_users);
+      rows.rows[0] = present;
       let details = super::details_from_rows(Some(22), &rows);
       assert!(!details.missing_users);
       assert_eq!(details.name, "general");
