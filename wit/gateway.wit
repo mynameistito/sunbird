@@ -27,6 +27,8 @@ interface gateway {
       /// The foreground user only when this event belongs to that account.
       /// Unknown sources with parallel clients return none.
       foreground-account: func() -> option<snowflake>;
+      /// False for session observations that bypass the store registry.
+      has-source-store: func() -> bool;
       id: func() -> option<snowflake>;
       channel: func() -> option<snowflake>;
       guild: func() -> option<snowflake>;

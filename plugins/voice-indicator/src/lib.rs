@@ -21,7 +21,6 @@ use sunbird::plugin::{
    host::{
       current_user,
       defer,
-      now,
       running_on,
       sleep,
    },
@@ -126,7 +125,7 @@ struct State {
    names:      HashMap<u64, String>,
    changed:    HashSet<u64>,
    account:    Option<u64>,
-   retry_at:   Option<u64>,
+   retry:      Option<u64>,
    generation: u64,
    latest:     HashMap<u64, u64>,
    desktop:    bool,
@@ -150,7 +149,7 @@ impl State {
          self.avatars.clear();
          self.latest.clear();
          self.calls.clear();
-         self.retry_at = None;
+         self.retry = None;
          self.changed.clear();
          self.invalidate(None);
       }
@@ -187,7 +186,7 @@ impl State {
       }
    }
 
-   fn tooltip(&self, call: Call) -> String {
+   fn tooltip(&self, call: Call) -> Option<String> {
       let fallback = if call.guild.is_some() {
          "Voice channel"
       } else {
@@ -220,13 +219,16 @@ impl State {
          .iter()
          .map(|&user| (user, self.avatars.get(&user).cloned()))
          .collect::<Vec<_>>();
-      voice_preview(
+      if !voice_preview(
+         self.account?,
          call.guild,
          call.channel,
          &label,
          &participants,
          u32::try_from(count).unwrap_or(u32::MAX),
-      );
+      ) {
+         return None;
+      }
       let mut label = format!("In Voice Chat\n{label}");
       let people = users
          .iter()
@@ -248,7 +250,7 @@ impl State {
             label.push_str(&format!(" +{}", count - people.len()));
          }
       }
-      label
+      Some(label)
    }
 
    fn end(&mut self, ended: impl Fn(&Call) -> bool) {
@@ -348,7 +350,7 @@ async fn refresh() {
       return;
    };
    let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
-      state.retry_at = None;
+      state.retry = None;
       let changed = std::mem::take(&mut state.changed);
       if changed.is_empty() {
          return (changed, Vec::new(), state.generation);
@@ -422,12 +424,15 @@ async fn refresh() {
          return;
       }
       let Ok(rows) = result else {
-         // Keep failed work for the next draw or voice event. A permanently
-         // unavailable cache must not keep a plugin task alive indefinitely.
+         // Cached rows may never render again. Coalesce failed batches
+         // into one timer, retired by a new refresh or account switch.
          STATE.with_borrow_mut(|state| {
             if batch.iter().any(|(id, _)| state.latest.get(id) == Some(&generation)) {
                state.changed.extend(changed.iter().copied());
-               state.retry_at = Some(now().saturating_add(5000));
+               if state.retry.is_none() {
+                  state.retry = Some(generation);
+                  defer(Hook::Retry.into(), generation);
+               }
             }
          });
          continue;
@@ -478,8 +483,8 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.7",
-   min_sunbird: "2026.12.22.0547",
+   version: "0.3.8",
+   min_sunbird: "2026.12.22.0613",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,
@@ -531,6 +536,11 @@ impl Plugin for VoiceIndicator {
    async fn gateway_event(tag: Hook, payload: &Payload) {
       if STATE.with_borrow(|state| state.desktop) {
          let Some(account) = payload.foreground_account() else {
+            // An unattributed reconnect snapshot cannot repopulate guild
+            // calls, but the old snapshot is no longer safe to advertise.
+            if tag == Hook::Supplemental && !payload.has_source_store() {
+               STATE.with_borrow_mut(|state| state.end(|call| call.guild.is_some()));
+            }
             return;
          };
          // The first event can beat the switch notification.
@@ -584,10 +594,15 @@ impl Plugin for VoiceIndicator {
       refresh().await;
    }
 
-   async fn deferred(tag: Hook, account: u64) {
-      if tag == Hook::Retry && current_user() == Some(account)
-         && STATE.with_borrow(|state| state.account == Some(account))
-      {
+   async fn deferred(tag: Hook, generation: u64) {
+      if tag != Hook::Retry {
+         return;
+      }
+      sleep(5000).await;
+      let pending = STATE.with_borrow(|state| {
+         state.retry == Some(generation) && state.account == current_user()
+      });
+      if pending {
          refresh().await;
       }
    }
@@ -602,17 +617,13 @@ impl Plugin for VoiceIndicator {
                state.select_account(account);
                return None;
             }
-            if let Some(user) = account
-               && state.retry_at.is_some_and(|at| now() >= at)
-            {
-               state.retry_at = None;
-               defer(Hook::Retry.into(), user);
-            }
          }
-         let tooltip = state
-            .desktop
-            .then(|| state.tooltip(call))
-            .filter(|_| tag == Hook::MemberList);
+         let tooltip = if state.desktop {
+            let label = state.tooltip(call)?;
+            (tag == Hook::MemberList).then_some(label)
+         } else {
+            None
+         };
          Some((call, tooltip))
       })?;
       // Discord shows deafened over muted.

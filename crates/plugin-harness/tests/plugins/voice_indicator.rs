@@ -182,6 +182,44 @@ scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
    );
 });
 
+scenario!(rejects_a_switch_during_preview_publication, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let user = app.user().id();
+   app.change(Change::Voice {
+      user,
+      channel: Some(500),
+   });
+   assert_eq!(app.decorations(Decoration::MemberName, user)[0].voice.as_ref().unwrap().account, 1);
+   app.switch_after_front_read(42);
+   // Inspect the first draw itself, before a second draw can clear the old state.
+   let drawn = phoenix_runtime::wasm_decorate(Decoration::MemberName, user);
+   assert_eq!(drawn, [] as [Rendered; 0]);
+});
+
+scenario!(unattributed_reconnect_retires_only_server_calls, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let member = app.user().id();
+   let friend = app.user().id();
+   app.change(Change::Streaming {
+      user: member,
+      server: Some(123),
+      channel: 500,
+   });
+   app.change(Change::Voice {
+      user: friend,
+      channel: Some(501),
+   });
+   app.accounts(1, true);
+   let event = phoenix_runtime::gateway::event("READY_SUPPLEMENTAL").unwrap();
+   phoenix_runtime::gateway::observe(event, r#"{"guilds":[]}"#);
+   assert_eq!(app.decorations(Decoration::MemberName, member), [] as [Rendered; 0]);
+   assert_eq!(beside(app, Decoration::AuthorName, friend), [SPEAKER]);
+});
+
 scenario!(ignores_background_voice_and_delayed_switches, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
@@ -275,7 +313,8 @@ scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
    }
    let user = app.user();
    user.display_name("Alex");
-   // Exhaust the immediate attempts. The next draw must requeue the lookup.
+   // Observe the fifth query without drawing a row or sending another event.
+   let before = app.query_count();
    for _ in 0..4 {
       app.fail_next_query();
    }
@@ -283,10 +322,10 @@ scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
       user:    user.id(),
       channel: Some(500),
    });
-   app.wait_until("voice participant name after retry", |app| {
-      beside(app, Decoration::MemberName, user.id())
-         == ["\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"]
-   });
+   app.wait_until("scheduled participant lookup", |app| app.query_count() >= before + 5);
+   assert_eq!(beside(app, Decoration::MemberName, user.id()), [
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"
+   ]);
 });
 
 scenario!(updates_the_roster_when_someone_moves, |app| {

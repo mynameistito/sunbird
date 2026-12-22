@@ -959,6 +959,10 @@ pub struct Payload {
 }
 
 impl gateway::HostPayload for Guest {
+   fn has_source_store(&mut self, payload: Resource<Payload>) -> bool {
+      self.table.get(&payload).is_ok_and(|payload| payload.store.is_some())
+   }
+
    fn foreground_account(&mut self, payload: Resource<Payload>) -> Option<u64> {
       crate::gateway::foreground_account(self.table.get(&payload).ok()?.store)
    }
@@ -3682,20 +3686,21 @@ impl ui::Host for Guest {
 
    fn voice_preview(
       &mut self,
+      account: u64,
       guild: Option<u64>,
       channel: u64,
       label: String,
       mut participants: Vec<(u64, Option<String>)>,
       total: u32,
-   ) {
-      // The desktop resolves the destination from the local store. Both
-      // stores and gateway imports require this permission.
-      if !self.plugin.permissions.allows(Permission::Gateway) {
-         return;
+   ) -> bool {
+      // Never relabel an already assembled roster after an account switch.
+      // Channel lookup also requires the stores/gateway permission.
+      self.voice_preview = None;
+      if !self.plugin.permissions.allows(Permission::Gateway)
+         || crate::account::foreground_user() != Some(account)
+      {
+         return false;
       }
-      let Some(account) = crate::account::foreground_user() else {
-         return;
-      };
       participants.truncate(4);
       self.voice_preview = Some(crate::VoicePreview {
          account,
@@ -3708,6 +3713,7 @@ impl ui::Host for Guest {
          participants,
          total,
       });
+      true
    }
 
    fn decorate(

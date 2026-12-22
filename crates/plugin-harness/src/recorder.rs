@@ -138,6 +138,7 @@ struct State {
    /// What sites other than Discord answer, by the start of the URL.
    web:      Vec<(String, Response)>,
    front:    u64,
+   after_front_read: Option<u64>,
    switch:   Option<u64>,
    parallel: bool,
    /// The URLs the plugins asked of them, oldest first.
@@ -311,6 +312,7 @@ impl Recorder {
             hidden:   Vec::new(),
             web:      Vec::new(),
             front:    ACCOUNT,
+            after_front_read: None,
             switch:   None,
             parallel: false,
             fetched:  Vec::new(),
@@ -440,6 +442,10 @@ impl Recorder {
 
    pub fn switch_on_fetch(&self, user: u64) {
       self.with(|state| state.switch = Some(user));
+   }
+
+   pub fn switch_after_front_read(&self, user: u64) {
+      self.with(|state| state.after_front_read = Some(user));
    }
 
    pub fn accounts(&self, front: u64, parallel: bool) {
@@ -783,7 +789,13 @@ impl Platform for Recorder {
    }
 
    fn front_account(&self) -> FrontAccount {
-      self.with(|state| FrontAccount::User(state.front))
+      self.with(|state| {
+         let front = state.front;
+         if let Some(next) = state.after_front_read.take() {
+            state.front = next;
+         }
+         FrontAccount::User(front)
+      })
    }
 
    fn only_account(&self, user: u64) -> bool {

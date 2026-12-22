@@ -1724,6 +1724,12 @@ impl App {
       RECORDER.switch_on_fetch(user);
    }
 
+   /// Switch accounts between a plugin reading the front user and the host
+   /// validating its result.
+   pub fn switch_after_front_read(&self, user: u64) {
+      RECORDER.switch_after_front_read(user);
+   }
+
    /// The front user and whether another client is signed in at the same time.
    pub fn accounts(&self, front: u64, parallel: bool) {
       RECORDER.accounts(front, parallel);
@@ -2101,6 +2107,12 @@ impl App {
          channel, id,
       )])
       .unwrap();
+   }
+
+   /// Number of store queries attempted, including failed queries.
+   #[must_use]
+   pub fn query_count(&self) -> usize {
+      self.session.trace().iter().filter(|line| line.starts_with("query ")).count()
    }
 
    /// Simulate a transient SQLite error on the next store query.
