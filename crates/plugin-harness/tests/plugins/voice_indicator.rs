@@ -343,11 +343,11 @@ scenario!(retries_a_successful_lookup_when_a_user_row_arrives_late, |app| {
    assert_eq!(late.id(), next);
    late.display_name("Alex");
    // The first timer sees another account without a confirmed switch.
-   // The original account is back by the next tick, with no new event.
+   // Restore the account on that read, before the switch observer can
+   // confirm it. A delayed test thread may already see the second tick.
    app.accounts(42, true);
    app.switch_after_front_read(1);
-   std::thread::sleep(std::time::Duration::from_secs(6));
-   assert_eq!(app.query_count(), before + 1);
+   app.wait_for_front_read();
    app.wait_until("automatic retry for a late user row", |app| app.query_count() >= before + 2);
    assert_eq!(beside(app, Decoration::MemberName, next), [
       "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"

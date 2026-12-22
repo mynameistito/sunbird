@@ -448,6 +448,10 @@ impl Recorder {
       self.with(|state| state.after_front_read = Some(user));
    }
 
+   pub fn front_read_pending(&self) -> bool {
+      self.with(|state| state.after_front_read.is_some())
+   }
+
    pub fn accounts(&self, front: u64, parallel: bool) {
       self.with(|state| {
          state.front = front;

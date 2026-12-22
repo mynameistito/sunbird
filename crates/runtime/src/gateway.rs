@@ -172,12 +172,22 @@ fn identify_store(store: usize, json: &str) {
    }
 }
 
-pub(crate) fn source_account(store: Option<usize>) -> Option<u64> {
-   if let Some(address) = store {
-      let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some((_, owner)) = stores.iter().find(|entry| entry.0 == address && entry.1.is_some()) {
-         return *owner;
-      }
+/// Snapshot registry ownership before queuing a plugin callback. A later
+/// READY must not lend its account to an earlier event.
+pub(crate) fn store_owner(store: Option<usize>) -> Option<u64> {
+   let address = store?;
+   let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   stores.iter().find(|entry| entry.0 == address)?.1
+}
+
+pub(crate) fn source_account(store: Option<usize>, owner: Option<u64>) -> Option<u64> {
+   if owner.is_some() {
+      return owner;
+   }
+   // Defer the single-client check until requested. If the store has
+   // since acquired an identity, its old event remains unattributed.
+   if store_owner(store).is_some() {
+      return None;
    }
    let front = crate::account::current_user()?;
    crate::platform()?.only_account(front).then_some(front)
@@ -1325,6 +1335,18 @@ mod tests {
       assert_eq!(rx.try_recv(), Ok(None));
       running.finish(true);
       assert_eq!(rx.try_recv(), Ok(Some(Applied::Ran)));
+   }
+
+   #[test]
+   fn queued_events_keep_their_original_store_owner() {
+      let address = usize::MAX;
+      let store = Some(address);
+      super::identify_store(address, r#"{"user":{"id":"1"}}"#);
+      let owner = super::store_owner(store);
+      super::identify_store(address, r#"{"user":{"id":"42"}}"#);
+      assert_eq!(super::source_account(store, owner), Some(1));
+      assert_eq!(super::source_account(store, None), None);
+      assert_eq!(super::store_owner(store), Some(42));
    }
 
    #[test]
