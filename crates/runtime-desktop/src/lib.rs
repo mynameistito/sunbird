@@ -136,6 +136,7 @@ mod channel;
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
+mod voice_preview;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod voice;
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -2227,6 +2228,9 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::ChannelEnd => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
+            if decoration == Decoration::MemberName {
+               voice_preview::invalidate(id);
+            }
          }
       },
    }
@@ -2651,7 +2655,13 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    // Windows may route discord:// to another client. Phoenix forwards a link
    // passed on its command line to the running window.
    #[cfg(windows)]
-   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
+   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok())
+      || url.strip_prefix("discord://-/channels/").is_some_and(|path| {
+         path.split_once('/').is_some_and(|(guild, channel)| {
+            (guild == "@me" || guild.parse::<u64>().is_ok()) && channel.parse::<u64>().is_ok()
+         })
+      })
+   {
       return std::env::current_exe()
          .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
          .map(drop)

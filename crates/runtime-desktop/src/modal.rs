@@ -3924,6 +3924,11 @@ unsafe extern "C" fn overlay_render_detour(
             if let Some(panels) = unsafe { crate::floating_panels::build(window, app) } {
                push_overlay(sret, panels);
             }
+            if !MODAL_OPEN.load(Ordering::Acquire)
+               && let Some(card) = crate::voice_preview::build()
+            {
+               push_overlay(sret, card);
+            }
          });
       }
       // Banners go here even while Settings is open and draws its own copy over

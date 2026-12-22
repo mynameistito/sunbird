@@ -2,11 +2,20 @@ use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
    Change,
+   Host,
    scenario,
 };
 
 const SPEAKER: &str = "\u{1F50A}";
 const STRUCK: &str = "\u{1F507}";
+
+fn member(app: &App, user: u64, fallback: &str) -> String {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      fallback.to_owned()
+   } else {
+      format!("{fallback}\nIn Voice Chat\nPrivate call\nuser{user}")
+   }
+}
 
 fn beside(app: &App, spot: Decoration, user: u64) -> Vec<String> {
    app.decorations(spot, user)
@@ -22,7 +31,9 @@ scenario!(marks_someone_while_they_are_in_voice, |app| {
       user,
       channel: Some(500),
    });
-   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
+   assert_eq!(beside(app, Decoration::MemberName, user), [member(
+      app, user, SPEAKER
+   )]);
    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
 
    app.change(Change::Voice {
@@ -37,7 +48,10 @@ scenario!(strikes_the_speaker_for_a_muted_microphone, |app| {
 
    app.change(Change::VoiceMuted { user, channel: 500 });
 
-   assert_eq!(beside(app, Decoration::MemberName, user), [STRUCK]);
+   assert_eq!(beside(app, Decoration::MemberName, user), [member(
+      app, user, STRUCK
+   )]);
+   assert_eq!(beside(app, Decoration::AuthorName, user), [STRUCK]);
 });
 
 scenario!(draws_only_where_it_is_switched_on, |app| {
@@ -62,7 +76,9 @@ scenario!(draws_only_in_the_member_list_with_headers_off, |app| {
 
    app.setting("messageHeaders").switch(false);
 
-   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
+   assert_eq!(beside(app, Decoration::MemberName, user), [member(
+      app, user, SPEAKER
+   )]);
    assert_eq!(beside(app, Decoration::AuthorName, user), [""; 0]);
 });
 
@@ -76,7 +92,9 @@ scenario!(draws_again_once_switched_back_on, |app| {
    app.setting("memberList").switch(false);
    app.setting("memberList").switch(true);
 
-   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
+   assert_eq!(beside(app, Decoration::MemberName, user), [member(
+      app, user, SPEAKER
+   )]);
 });
 
 scenario!(keeps_a_place_switched_off_after_a_restart, |app| {
@@ -94,10 +112,11 @@ scenario!(keeps_a_place_switched_off_after_a_restart, |app| {
 });
 
 scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
+   let server = app.server().id();
    let (in_server, in_call) = (app.user().id(), app.user().id());
    app.change(Change::Streaming {
       user:    in_server,
-      server:  Some(app.server().id()),
+      server:  Some(server),
       channel: 500,
    });
    app.change(Change::Streaming {
@@ -106,8 +125,55 @@ scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
       channel: 501,
    });
 
+   if !matches!(app.host(), Host::Android | Host::Ios) {
+      let drawn = app.decorations(Decoration::MemberName, in_server);
+      let card = drawn[0].voice.as_ref().unwrap();
+      assert_eq!(card.guild, Some(server));
+      assert_eq!(card.channel, 500);
+      assert_eq!(card.participants, [(in_server, None)]);
+   }
    app.change(Change::Presences);
 
    assert_eq!(beside(app, Decoration::MemberName, in_server), [""; 0]);
-   assert_eq!(beside(app, Decoration::MemberName, in_call), [SPEAKER]);
+   assert_eq!(beside(app, Decoration::MemberName, in_call), [member(
+      app, in_call, SPEAKER
+   )]);
+});
+
+scenario!(updates_the_roster_when_someone_moves, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let a = app.user();
+   let b = app.user();
+   a.display_name("Alex");
+   b.display_name("Sam");
+   for user in [a.id(), b.id()] {
+      app.change(Change::Voice {
+         user,
+         channel: Some(500),
+      });
+   }
+   assert_eq!(beside(app, Decoration::MemberName, a.id()), [
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex, Sam"
+   ]);
+   let drawn = app.decorations(Decoration::MemberName, a.id());
+   let card = drawn[0].voice.as_ref().unwrap();
+   assert_eq!(card.guild, None);
+   assert_eq!(card.total, 2);
+   assert_eq!(card.participants, [(a.id(), None), (b.id(), None)]);
+   app.change(Change::Voice {
+      user:    b.id(),
+      channel: Some(501),
+   });
+   assert_eq!(beside(app, Decoration::MemberName, a.id()), [
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"
+   ]);
+   let moved = app.decorations(Decoration::MemberName, b.id());
+   let card = moved[0].voice.as_ref().unwrap();
+   assert_eq!(card.channel, 501);
+   assert_eq!(card.participants, [(b.id(), None)]);
+   assert_eq!(beside(app, Decoration::MemberName, b.id()), [
+      "\u{1F50A}\nIn Voice Chat\nPrivate call\nSam"
+   ]);
 });

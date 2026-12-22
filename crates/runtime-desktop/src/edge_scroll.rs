@@ -52,6 +52,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       phoenix_sigs::locate::scroll::mouse_move(ix)
    }) {
       Ok(moves) => {
+         crate::voice_preview::install(moves);
          if let Some(left) = moves.left {
             let _ = EDGES.set(Edges { moves, left });
          } else {

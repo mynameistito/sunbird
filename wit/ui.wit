@@ -339,7 +339,8 @@ interface ui {
    }
 
    /// One run of a decoration. `icons` show where the client draws icons (member, author and
-   /// channel decorations, server tooltips), and `text` elsewhere.
+   /// channel decorations, server tooltips), and `text` elsewhere. Desktop member rows built
+   /// with GPUI use the first line as the icon fallback and any remaining lines as its tooltip.
    record piece {
       text: string,
       color: option<argb>,
@@ -358,6 +359,12 @@ interface ui {
 
    /// Dropping it takes the UI down.
    resource mounted;
+
+   /// During a member-name render, make the icon tooltip a desktop voice preview.
+   /// The second tooltip line labels the channel link. Pass up to four user IDs
+   /// with Discord avatar hashes, and the total including participants omitted.
+   voice-preview: func(guild: option<snowflake>, channel: snowflake,
+      participants: list<tuple<snowflake, option<string>>>, total: u32);
 
    /// Draws through `ui-handler.render` per item, kept until `invalidate`. Dropping it takes its
    /// drawings down.

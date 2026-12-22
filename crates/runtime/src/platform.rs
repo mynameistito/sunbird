@@ -435,9 +435,20 @@ pub struct Piece {
    pub icons: Vec<Glyph>,
 }
 
+/// A member icon's channel link and Discord avatars.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePreview {
+   pub user: u64,
+   pub guild: Option<u64>,
+   pub channel: u64,
+   pub participants: Vec<(u64, Option<String>)>,
+   pub total: u32,
+}
+
 /// What one wasm decorator drew for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
+   pub voice: Option<Arc<VoicePreview>>,
    pub priority: i32,
    pub pieces:   Vec<Piece>,
    pub tint:     Option<u32>,

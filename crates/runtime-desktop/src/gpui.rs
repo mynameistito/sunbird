@@ -2543,6 +2543,7 @@ fn accessory_muted() -> [f32; 4] {
 /// can draw them, else its text.
 #[derive(Clone, Debug)]
 pub struct Piece {
+   pub voice: Option<Arc<phoenix_runtime::VoicePreview>>,
    pub text:  String,
    pub color: Option<u32>,
    pub icons: Vec<Icon>,
@@ -2979,7 +2980,7 @@ fn svg_icon(
 /// they can be drawn, else its text. An icon's image is drawn in place of its
 /// SVG where the render's `App` is known ([`with_app`]) or not needed.
 fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
-   inline_row_weighted(b, pieces, font_px, None)
+   inline_row_weighted(b, pieces, font_px, None, None)
 }
 
 /// The text size of pieces after a member's or DM recipient's name, in px at
@@ -2993,11 +2994,21 @@ pub const fn icon_px(font_px: f32) -> f32 {
 
 /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
 /// gaps follow Discord's zoom.
-fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
+fn inline_row_weighted(
+   b: &Builder,
+   pieces: &[Piece],
+   font_px: f32,
+   weight: Option<f32>,
+   name_run: Option<usize>,
+) -> RawDiv {
    let size = icon_px(font_px);
    let icon_size = zoomed(size);
    let mut row = b.h_row_gap(zoomed(4.0), false);
-   for piece in pieces {
+   for (index, piece) in pieces.iter().enumerate() {
+      let (fallback, tooltip) = match (name_run, piece.text.split_once('\n')) {
+         (Some(run), Some((text, label))) if !piece.icons.is_empty() => (text, Some((run, label))),
+         _ => (piece.text.as_str(), None),
+      };
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut icons = b.h_row_gap(zoomed(2.0), false);
@@ -3021,10 +3032,23 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
             });
             b.push_any(&mut icons, &mut element);
          }
-         row = b.push_div(row, icons);
-      } else if !piece.text.is_empty()
+         // The row scopes element IDs. Keep changing labels out of the intern
+         // table.
+         if let Some(voice) = &piece.voice
+            && crate::voice_preview::attach(&mut icons, voice.user)
+         {
+            row = b.push_div(row, icons);
+         } else if let Some((run, label)) = tooltip {
+            let id = format!("sunbird-name-{run}-{index}");
+            if let Some(mut tip) = crate::composer::buttons::with_tooltip(icons, &id, label) {
+               b.push_any(&mut row, &mut tip);
+            }
+         } else {
+            row = b.push_div(row, icons);
+         }
+      } else if !fallback.is_empty()
          && let Some(line) = b.text_line_sized(
-            &piece.text,
+            fallback,
             hsla,
             zoomed(font_px),
             zoomed(font_px + 4.0),
@@ -3071,7 +3095,7 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], name_gap: Option<f32>) 
    let b = Builder::new(sym);
    let icons = |piece: &Piece| name_gap.is_some() && SVG.get().is_some() && !piece.icons.is_empty();
    for (i, run) in pieces.chunk_by(|a, b| icons(a) == icons(b)).enumerate() {
-      let mut row = inline_row(&b, run, NAME_PIECE_PX);
+      let mut row = inline_row_weighted(&b, run, NAME_PIECE_PX, None, name_gap.map(|_| i));
       if let Some(lead) = name_gap {
          b.style_div(&mut row, |style| {
             let gap = if i == 0 { lead } else { 4.0 };
@@ -3127,7 +3151,7 @@ pub fn wrap_with_rows(
       }
    }
    for pieces in rows {
-      outer = b.push_div(outer, inline_row_weighted(&b, pieces, font_px, weight));
+      outer = b.push_div(outer, inline_row_weighted(&b, pieces, font_px, weight, None));
    }
    b.write_any(outer, sret);
    true
@@ -3329,6 +3353,7 @@ mod tests {
          .map(|count| {
             super::Piece {
                text:  "text".to_owned(),
+               voice: None,
                color: None,
                icons: vec![
                   super::Icon {

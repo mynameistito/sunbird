@@ -3645,6 +3645,23 @@ impl ui::Host for Guest {
       self.show_dialog(dialog, &root, footer.as_ref())
    }
 
+   fn voice_preview(
+      &mut self,
+      guild: Option<u64>,
+      channel: u64,
+      mut participants: Vec<(u64, Option<String>)>,
+      total: u32,
+   ) {
+      participants.truncate(4);
+      self.voice_preview = Some(crate::VoicePreview {
+         user: 0,
+         guild,
+         channel,
+         participants,
+         total,
+      });
+   }
+
    fn decorate(
       &mut self,
       tag: u32,

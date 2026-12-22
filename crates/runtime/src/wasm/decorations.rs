@@ -229,11 +229,16 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
       return Ok(None);
    };
    let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
-                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
-      Some(handler) => handler.call_render(accessor, tag, id).await,
-      None => Ok(None),
+                     exports: &crate::wasm::Exports| {
+      let Some(handler) = exports.ui.as_ref() else {
+         return Ok((None, None));
+      };
+      accessor.with(|mut access| access.get().voice_preview = None);
+      let result = handler.call_render(accessor, tag, id).await?;
+      let preview = accessor.with(|mut access| access.get().voice_preview.take());
+      Ok((result, preview))
    };
-   let Some(Some(rendered)) = session.blocking_or_busy(wait, call)? else {
+   let Some((Some(rendered), preview)) = session.blocking_or_busy(wait, call)? else {
       return Ok(None);
    };
    let pieces = rendered
@@ -255,7 +260,14 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
          decoration,
          Decoration::MessageToolbar | Decoration::MessageMedia
       );
+   let voice = preview
+      .filter(|card| decoration == Decoration::MemberName && id != 0 && card.channel != 0)
+      .map(|mut card| {
+         card.user = id;
+         std::sync::Arc::new(card)
+      });
    Ok(draws.then_some(Rendered {
+      voice,
       priority,
       pieces,
       tint: rendered.tint,

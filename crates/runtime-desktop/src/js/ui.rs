@@ -239,6 +239,7 @@ fn parse_rendered(
          return None;
       }
       return Some(RenderedAccessory {
+         voice: None,
          priority,
          text,
          color: None,
@@ -283,6 +284,7 @@ fn parse_rendered(
          .filter(|_| obj.get::<_, Option<bool>>("markup").ok().flatten() == Some(true))
          .and_then(|message| crate::markup::prepare(&text, message));
       return Some(RenderedAccessory {
+         voice: None,
          priority,
          text,
          color,
