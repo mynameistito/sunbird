@@ -265,6 +265,7 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
          && id != 0 && card.channel != 0)
       .map(|mut card| {
          card.user = id;
+         card.decorator = decorator;
          std::sync::Arc::new(card)
       });
    Ok(draws.then_some(Rendered {

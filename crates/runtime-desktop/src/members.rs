@@ -310,10 +310,22 @@ impl Decorations {
       })
    }
 
-   pub fn pending(&self, user: u64) -> bool {
-      self.cache.read().is_ok_and(|map| {
-         matches!(map.get(user), Some(CacheEntry::Pending | CacheEntry::Partial(_)))
-      })
+   /// Queue a missing row, then read the decoration and its status under
+   /// one lock. A worker may have finished since lookup returned.
+   pub fn voice(&'static self, user: u64, decorator: u64) -> crate::voice_preview::Snapshot {
+      use crate::voice_preview::Snapshot;
+      let _ = self.lookup(user);
+      let Ok(map) = self.cache.read() else {
+         return Snapshot::Gone;
+      };
+      match map.get(user) {
+         Some(CacheEntry::Ready(items)) => items
+            .iter()
+            .filter_map(|item| item.voice.as_ref())
+            .find(|card| card.decorator == decorator)
+            .map_or(Snapshot::Gone, |card| Snapshot::Ready(card.clone())),
+         Some(CacheEntry::Partial(_) | CacheEntry::Pending) | None => Snapshot::Pending,
+      }
    }
 
    /// What the decorations drew for `user_id`, queueing them when unknown.

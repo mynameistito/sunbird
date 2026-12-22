@@ -64,9 +64,7 @@ pub fn wanted() -> bool {
       && crate::elements::supported()
 }
 
-// Node SVG leaves have no interactivity or element ID. A temporary tint
-// identifies the leaf until paint, where the renderer has its actual bounds.
-// Only live cache entries own a tag. Restore the plugin color before drawing.
+// Rows can be recycled independently of their cached author.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
    Member,
@@ -85,104 +83,142 @@ impl Row {
 struct Icon {
    row:     Row,
    preview: Weak<VoicePreview>,
-   color:   Option<u32>,
+   touched: u64,
    window:  usize,
    bounds:  Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy)]
 struct Candidate {
-   window: usize,
-   user:   u64,
-   row:    Row,
-   point:  [f32; 2],
+   decorator: u64,
+   window:    usize,
+   user:      u64,
+   row:       Row,
+   point:     [f32; 2],
 }
 
 thread_local! {
-   static ICONS: RefCell<HashMap<u32, Icon>> = RefCell::default();
+   static ICONS: RefCell<HashMap<u64, Icon>> = RefCell::default();
    // A virtual list can discard a row without painting the old location.
    // Confirm a prospective hit with one fresh render before opening the card.
    static CANDIDATE: Cell<Option<Candidate>> = const { Cell::new(None) };
-   static NEXT: Cell<u16> = const { Cell::new(0) };
+   static CLOCK: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn marker(preview: &Arc<VoicePreview>, color: Option<u32>) -> Option<u32> {
+// Both node and GPUI SVG builders copy paths up to 23 bytes inline.
+// The asset loader resolves the icon independently of the transient hit
+// target. A cached leaf therefore retains its own shape and original tint.
+const MAX_TARGETS: usize = 1024;
+static ASSETS: std::sync::RwLock<Vec<&'static str>> = std::sync::RwLock::new(Vec::new());
+
+pub fn asset(path: &str) -> Option<&'static str> {
+   let rest = path.strip_prefix("sv/")?;
+   if rest.len() != 20 || !rest.bytes().all(|c| c.is_ascii_hexdigit()) {
+      return None;
+   }
+   let slot = usize::from_str_radix(&rest[..4], 16).ok()?;
+   ASSETS.read().ok()?.get(slot).copied()
+}
+
+pub fn path(
+   preview: &Arc<VoicePreview>,
+   message: Option<u64>,
+   original: &'static str,
+) -> Option<String> {
    if !wanted() {
       return None;
    }
-   register(preview, color, Row::Member)
+   alias(preview, message.map_or(Row::Member, Row::Message), original)
 }
 
-pub fn header_marker(preview: &Arc<VoicePreview>, color: Option<u32>, message: u64) -> Option<u32> {
-   if !wanted() {
-      return None;
-   }
-   register(preview, color, Row::Message(message))
+fn alias(preview: &Arc<VoicePreview>, row: Row, original: &'static str) -> Option<String> {
+   // Only paths already interned in the bounded plugin icon store reach here.
+   let mut assets = ASSETS.write().ok()?;
+   let slot = assets
+      .iter()
+      .position(|&path| path == original)
+      .unwrap_or_else(|| {
+         assets.push(original);
+         assets.len() - 1
+      });
+   drop(assets);
+   let key = register(preview, row);
+   Some(format!("sv/{slot:04x}{key:016x}"))
 }
 
-fn register(preview: &Arc<VoicePreview>, color: Option<u32>, row: Row) -> Option<u32> {
+fn tick() -> u64 {
+   CLOCK.set(CLOCK.get().wrapping_add(1));
+   CLOCK.get()
+}
+
+fn register(preview: &Arc<VoicePreview>, row: Row) -> u64 {
    ICONS.with_borrow_mut(|icons| {
-      if icons.len() >= 512 {
-         icons.retain(|_, icon| icon.preview.strong_count() != 0);
-      }
-      // Reuse the tag across repeated renders, including cached GPUI frames.
       let weak = Arc::downgrade(preview);
-      if let Some((&key, _)) = icons
-         .iter()
+      let touched = tick();
+      if let Some((&key, item)) = icons
+         .iter_mut()
          .find(|(_, item)| item.row == row && item.preview.ptr_eq(&weak))
       {
-         return Some(key);
+         item.touched = touched;
+         return key;
       }
-      if icons.len() >= 8192 {
-         return None;
-      }
-      loop {
-         let tag = NEXT.get();
-         NEXT.set(tag.wrapping_add(1));
-         let key = 0xFDB7_0000 | u32::from(tag);
-         if let std::collections::hash_map::Entry::Vacant(slot) = icons.entry(key) {
-            slot.insert(Icon {
-               row,
-               preview: weak,
-               color,
-               window: 0,
-               bounds: None,
-            });
-            return Some(key);
+      if icons.len() >= MAX_TARGETS {
+         icons.retain(|_, icon| icon.preview.strong_count() != 0);
+         if icons.len() >= MAX_TARGETS
+            && let Some((&oldest, _)) = icons.iter().min_by_key(|(_, icon)| icon.touched)
+         {
+            icons.remove(&oldest);
          }
       }
+      icons.insert(touched, Icon {
+         row,
+         preview: weak,
+         touched,
+         window: 0,
+         bounds: None,
+      });
+      touched
    })
 }
 
-pub fn paint(
-   window: usize,
-   [h, s, l, a]: [f32; 4],
-   bounds: impl FnOnce() -> [f32; 4],
-) -> Option<[f32; 4]> {
-   if (a - 253.0 / 255.0).abs() > 0.0001 {
-      return None;
+pub fn has_targets() -> bool {
+   ICONS.with_borrow(|icons| !icons.is_empty())
+}
+
+pub fn paint(window: usize, path: &[u8], rect: [f32; 4]) {
+   if path.len() != 23 || !path.starts_with(b"sv/") {
+      return;
    }
-   let key = phoenix_themes::Color::from_hsla(phoenix_themes::Hsla { h, s, l, a }).to_argb_u32();
-   let (user, color, rect, row) = ICONS.with_borrow_mut(|icons| {
+   let Some(key) = std::str::from_utf8(&path[7..])
+      .ok()
+      .and_then(|s| u64::from_str_radix(s, 16).ok())
+   else {
+      return;
+   };
+   let Some((user, decorator, row)) = ICONS.with_borrow_mut(|icons| {
       let icon = icons.get_mut(&key)?;
       let preview = icon.preview.upgrade()?;
-      let rect = bounds();
       icon.window = window;
       icon.bounds = Some(rect);
-      Some((preview.user, icon.color, rect, icon.row))
-   })?;
+      icon.touched = tick();
+      Some((preview.user, preview.decorator, icon.row))
+   }) else {
+      return;
+   };
    if let Some(hit) = CANDIDATE.get()
       && hit.window == window
       && hit.user == user
+      && hit.decorator == decorator
       && hit.row == row
       && inside(rect, hit.point)
    {
       CANDIDATE.set(None);
-      OPEN.set(Some(Open::new(window, user, row, rect)));
+      OPEN.set(Some(Open::new(window, user, decorator, row, rect)));
       modal::refresh_overlays();
    }
    if OPEN.get().is_some_and(|open| {
       open.user == user
+         && open.decorator == decorator
          && open.row == row
          && open.window == window
          && open
@@ -193,23 +229,20 @@ pub fn paint(
    }) {
       close();
    }
-   Some(color.map_or_else(
-      || color_to_hsla(sunbird_palette().text_muted, Some(0.85)),
-      gpui::argb_to_hsla,
-   ))
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Open {
-   row:    Row,
-   window: usize,
-   user:   u64,
-   anchor: [f32; 4],
-   at:     [f32; 2],
+   decorator: u64,
+   row:       Row,
+   window:    usize,
+   user:      u64,
+   anchor:    [f32; 4],
+   at:        [f32; 2],
 }
 
 impl Open {
-   fn new(window_id: usize, user: u64, row: Row, anchor: [f32; 4]) -> Self {
+   fn new(window_id: usize, user: u64, decorator: u64, row: Row, anchor: [f32; 4]) -> Self {
       let [left, top, width, height] = anchor;
       let (window, _) = crate::floating_panels::window_size().unwrap_or((left + width, top));
       let x = (left + width / 2.0 - WIDTH / 2.0).clamp(0.0, (window - WIDTH - 6.0).max(0.0));
@@ -221,6 +254,7 @@ impl Open {
       Self {
          row,
          window: window_id,
+         decorator,
          user,
          anchor,
          at: [x, y],
@@ -240,14 +274,18 @@ thread_local! {
    static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
 }
 
-fn preview_for(open: Open) -> Option<Arc<VoicePreview>> {
+pub enum Snapshot {
+   Pending,
+   Gone,
+   Ready(Arc<VoicePreview>),
+}
+
+fn preview_for(open: Open) -> Snapshot {
    open
       .row
       .place()
       .decorations()
-      .lookup(open.user)?
-      .into_iter()
-      .find_map(|item| item.voice)
+      .voice(open.user, open.decorator)
 }
 
 fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
@@ -300,20 +338,23 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
             if icon.window != window || !inside(icon.bounds?, [x, y]) {
                return None;
             }
-            Some((icon.preview.upgrade()?.user, icon.row))
+            let card = icon.preview.upgrade()?;
+            Some((card.user, card.decorator, icon.row))
          })
       });
       let previous = CANDIDATE.get();
       close();
-      if let Some((user, row)) = hit {
+      if let Some((user, decorator, row)) = hit {
          CANDIDATE.set(Some(Candidate {
+            decorator,
             window,
             user,
             row,
             point: [x, y],
          }));
-         if !previous.is_some_and(|hit| hit.window == window && hit.user == user && hit.row == row)
-         {
+         if !previous.is_some_and(|hit| {
+            hit.window == window && hit.user == user && hit.decorator == decorator && hit.row == row
+         }) {
             row.place().redraw();
          }
       }
@@ -344,7 +385,7 @@ unsafe fn on_press(
       }
       let Some(open) = OPEN.get() else { return };
       close();
-      let Some(preview) = preview_for(open) else {
+      let Snapshot::Ready(preview) = preview_for(open) else {
          return;
       };
       if preview.channel != data as u64 {
@@ -373,11 +414,13 @@ fn avatar(user: u64, hash: Option<&str>) -> String {
 pub fn build() -> Option<RawDiv> {
    let open = OPEN.get()?;
    VISIBLE.store(open.user, Ordering::Relaxed);
-   let Some(preview) = preview_for(open) else {
-      if !open.row.place().decorations().pending(open.user) {
+   let preview = match preview_for(open) {
+      Snapshot::Ready(card) => card,
+      Snapshot::Pending => return None,
+      Snapshot::Gone => {
          close();
-      }
-      return None;
+         return None;
+      },
    };
    let pal = sunbird_palette();
    let text = color_to_hsla(pal.text, None);
@@ -443,8 +486,9 @@ mod tests {
    };
 
    #[test]
-   fn node_color_carries_the_member_to_paint_until_eviction() {
+   fn inline_paths_track_only_their_own_row_and_expire_independently_of_the_asset() {
       let card = std::sync::Arc::new(VoicePreview {
+         decorator:    12,
          label:        "General".to_owned(),
          user:         9,
          guild:        Some(22),
@@ -452,59 +496,60 @@ mod tests {
          participants: Vec::new(),
          total:        1,
       });
-      let color = 0xFFF2_3F43;
-      let key = super::register(&card, Some(color), super::Row::Member).unwrap();
-      let first = super::register(&card, Some(color), super::Row::Message(100)).unwrap();
-      let second = super::register(&card, Some(color), super::Row::Message(101)).unwrap();
-      assert_ne!(first, key);
-      assert_ne!(first, second);
-      let rgba = crate::accessories::argb_to_rgba(key);
-      let hsla = phoenix_themes::Color::from_rgba_u32(rgba).to_hsla();
-      let marker = [hsla.h, hsla.s, hsla.l, hsla.a];
+      let marker = super::alias(&card, super::Row::Member, "speaker").unwrap();
+      let key = super::register(&card, super::Row::Member);
+      let tint = super::alias(&card, super::Row::Message(100), "speaker").unwrap();
+      assert_eq!(tint.len(), 23);
+      assert_ne!(marker, tint);
       let rect = [110.0, 200.0, 16.0, 16.0];
-      let painted = super::paint(7, marker, || rect).unwrap();
-      assert_eq!(
-         painted.map(f32::to_bits),
-         crate::gpui::argb_to_hsla(color).map(f32::to_bits)
-      );
-      super::ICONS.with_borrow(|icons| {
-         let icon = &icons[&key];
-         assert_eq!(icon.window, 7);
-         assert_eq!(icon.preview.upgrade().unwrap().user, 9);
-         assert!(super::inside(icon.bounds.unwrap(), [115.0, 210.0]));
-      });
-      let header =
-         phoenix_themes::Color::from_rgba_u32(crate::accessories::argb_to_rgba(first)).to_hsla();
-      let tint = [header.h, header.s, header.l, header.a];
       let header_rect = [80.0, 80.0, 18.0, 18.0];
-      super::paint(7, tint, || header_rect).unwrap();
+      super::paint(7, marker.as_bytes(), rect);
+      super::paint(7, tint.as_bytes(), header_rect);
       let mut motion = [0u8; super::POINTER_INPUT.move_position + 8];
       motion[..4].copy_from_slice(&super::POINTER_INPUT.moved.to_ne_bytes());
-      for coord in motion[super::POINTER_INPUT.move_position..].as_chunks_mut::<4>().0 {
+      for coord in motion[super::POINTER_INPUT.move_position..]
+         .as_chunks_mut::<4>()
+         .0
+      {
          coord.copy_from_slice(&90.0f32.to_ne_bytes());
       }
       // SAFETY: motion contains the pointer tag and both pixel coordinates.
       unsafe { super::input(7usize as *mut _, motion.as_ptr()) };
-      super::paint(7, marker, || rect).unwrap();
+      super::paint(7, marker.as_bytes(), rect);
       assert!(super::OPEN.get().is_none());
-      super::paint(7, tint, || header_rect).unwrap();
+      let mut other = (*card).clone();
+      other.decorator = 13;
+      let other = std::sync::Arc::new(other);
+      let second = super::alias(&other, super::Row::Message(100), "speaker").unwrap();
+      super::paint(7, second.as_bytes(), header_rect);
+      assert!(super::OPEN.get().is_none());
+      super::paint(7, tint.as_bytes(), header_rect);
+      assert_eq!(super::OPEN.get().unwrap().decorator, 12);
       assert!(matches!(
          super::OPEN.get().unwrap().row,
          super::Row::Message(100)
       ));
-      super::paint(7, tint, || rect).unwrap();
+      super::paint(7, tint.as_bytes(), rect);
       assert!(super::OPEN.get().is_none());
       let event = super::POINTER_INPUT.scroll;
       // SAFETY: scroll handling reads only the event's tag.
       unsafe { super::input(7usize as *mut _, std::ptr::from_ref(&event).cast()) };
       super::ICONS.with_borrow(|icons| assert!(icons[&key].bounds.is_none()));
+      for id in 200..1400 {
+         super::register(&card, super::Row::Message(id));
+      }
+      super::ICONS.with_borrow(|icons| {
+         assert!(!icons.contains_key(&key));
+         assert_eq!(icons.len(), super::MAX_TARGETS);
+      });
       drop(card);
-      assert!(super::paint(7, marker, || rect).is_none());
+      assert_eq!(super::asset(&marker), Some("speaker"));
    }
 
    #[test]
    fn channel_links_preserve_the_call_context() {
       let mut card = VoicePreview {
+         decorator:    12,
          label:        "General".to_owned(),
          user:         8,
          guild:        Some(22),
@@ -535,11 +580,12 @@ mod tests {
    #[test]
    fn pointer_can_cross_from_icon_to_card() {
       let open = Open {
-         row:    super::Row::Member,
-         window: 1,
-         user:   1,
-         anchor: [100.0, 150.0, 16.0, 16.0],
-         at:     [5.0, 52.0],
+         decorator: 12,
+         row:       super::Row::Member,
+         window:    1,
+         user:      1,
+         anchor:    [100.0, 150.0, 16.0, 16.0],
+         at:        [5.0, 52.0],
       };
       for y in 90u16..=160 {
          assert!(open.contains(108.0, f32::from(y)));

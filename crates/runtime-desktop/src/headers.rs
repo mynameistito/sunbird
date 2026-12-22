@@ -621,16 +621,6 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    } else {
       Vec::new()
    };
-   // One author can have several visible messages. Give each its own
-   // painted bounds, including the arm64 icon-only header path.
-   for item in &mut drawn {
-      if let Some(voice) = item.voice.take()
-         && let Some(icon) = item.icons.first_mut()
-         && let Some(tag) = crate::voice_preview::header_marker(&voice, icon.color, message_id)
-      {
-         icon.color = Some(tag);
-      }
-   }
    if wasm_in_headers() {
       if !has_header(message_id)
          && let Ok(mut seen) = WITH_HEADER.write()
@@ -642,25 +632,37 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    drawn
 }
 
+type NodeIcon = (std::borrow::Cow<'static, str>, Option<u32>);
+
+fn node_icons(item: RenderedAccessory, message: Option<u64>) -> impl Iterator<Item = NodeIcon> {
+   item.icons.into_iter().enumerate().map(move |(index, icon)| {
+      let path = icon.path();
+      let alias = item
+         .voice
+         .as_ref()
+         .filter(|_| index == 0)
+         .and_then(|voice| crate::voice_preview::path(voice, message, path));
+      let path = alias.map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned);
+      (path, icon.color)
+   })
+}
+
 /// The icons the header decorations drew for `message_id`'s author.
 #[cfg(arm64_desktop)]
-fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+fn icons_for_message(message_id: u64) -> Vec<NodeIcon> {
    drawn_for_message(message_id)
       .into_iter()
-      .flat_map(|item| item.icons)
-      .map(|icon| (icon.path(), icon.color))
+      .flat_map(|item| node_icons(item, Some(message_id)))
       .collect()
 }
 
 /// What the header decorations drew for the author of the message at
 /// `frame`, queueing what is unknown.
-fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccessory> {
-   let Some(&slot) = symbols.slots.get(site) else {
-      return Vec::new();
-   };
+fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Option<(u64, Vec<RenderedAccessory>)> {
+   let &slot = symbols.slots.get(site)?;
    // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
    let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
-   drawn_for_message(message_id)
+   Some((message_id, drawn_for_message(message_id)))
 }
 
 /// Appends `icons` to `node`, each in a `size` px box.
@@ -670,7 +672,7 @@ fn append_icons(
    push_svg: PushSvgFn,
    svg_color: usize,
    size: f32,
-   icons: Vec<(&'static str, Option<u32>)>,
+   icons: Vec<NodeIcon>,
 ) -> *mut c_void {
    for (path, color) in icons {
       let mut leaf = [0u64; LEAF_WORDS];
@@ -760,7 +762,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    if !active() || node.is_null() || frame.is_null() {
       return node;
    }
-   let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
+   let Ok(Some((message, drawn))) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
    append_drawn(
@@ -768,7 +770,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       node,
       drawn,
       header_icon_size(&symbols.nodes),
-      true,
+      Some(message),
    )
 }
 
@@ -792,7 +794,7 @@ pub fn append_to_node(
    icon_size: f32,
 ) -> *mut c_void {
    SYMBOLS.get().map_or(node, |symbols| {
-      append_drawn(&symbols.nodes, node, drawn, icon_size, false)
+      append_drawn(&symbols.nodes, node, drawn, icon_size, None)
    })
 }
 
@@ -808,8 +810,9 @@ fn append_drawn(
    mut node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
-   message_header: bool,
+   message: Option<u64>,
 ) -> *mut c_void {
+   let message_header = message.is_some();
    // The name keeps its own gap, so only text right after other text needs one.
    // SVG leaves keep none, so icons right after any text get a space first.
    let mut after_text = false;
@@ -845,20 +848,13 @@ fn append_drawn(
          _ => {
             after_text = false;
             after_icons = !item.icons.is_empty();
-            let marker = item.voice.as_ref().and_then(|voice| {
-               crate::voice_preview::marker(voice, item.icons.first()?.color)
-            });
             append_icons(
                node,
                nodes.svg_new,
                nodes.push_svg,
                nodes.svg_color,
                icon_size,
-               item
-                  .icons
-                  .into_iter()
-                  .map(|icon| (icon.path(), marker.or(icon.color)))
-                  .collect(),
+               node_icons(item, message).collect(),
             )
          },
       };
@@ -1102,7 +1098,7 @@ pub mod arm64 {
       icon_size: f32,
    ) -> *mut c_void {
       SYMBOLS.get().map_or(node, |symbols| {
-         append_drawn(&symbols.nodes, node, drawn, icon_size, false)
+         append_drawn(&symbols.nodes, node, drawn, icon_size, None)
       })
    }
 

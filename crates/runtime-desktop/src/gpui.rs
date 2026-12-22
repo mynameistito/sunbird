@@ -2939,14 +2939,14 @@ pub fn svg_ready() -> bool {
 fn svg_icon(
    b: &Builder,
    svg: &SvgSymbols,
-   path: &'static str,
+   path: &str,
    size: u64,
    color: [f32; 4],
 ) -> RawAnyElement {
    let mut fresh = RawSvg::zeroed();
    let mut icon = RawSvg::zeroed();
    // SAFETY: `svg()` builds into a buffer that fits an `Svg`, and `path` moves
-   // it into the second with a `'static` path.
+   // it into the second, copying the path into a SmolStr.
    unsafe {
       (svg.new)(&raw mut fresh, b.sym.caller_loc);
       (svg.path)(&raw mut icon, &raw mut fresh, path.as_ptr(), path.len());
@@ -3012,10 +3012,10 @@ fn inline_row_weighted(
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let marker = piece.voice.as_ref().and_then(|voice| {
-            crate::voice_preview::marker(voice, piece.icons.first()?.color)
+            crate::voice_preview::path(voice, None, piece.icons.first()?.path())
          });
          let mut icons = b.h_row_gap(zoomed(2.0), false);
-         for icon in &piece.icons {
+         for (glyph, icon) in piece.icons.iter().enumerate() {
             let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
             let image = icon
                .uri
@@ -3028,9 +3028,9 @@ fn inline_row_weighted(
                svg_icon(
                   b,
                   svg,
-                  icon.path(),
+                  marker.as_deref().filter(|_| glyph == 0).unwrap_or_else(|| icon.path()),
                   icon_size,
-                  marker.or(icon.color).map_or(hsla, argb_to_hsla),
+                  icon.color.map_or(hsla, argb_to_hsla),
                )
             });
             b.push_any(&mut icons, &mut element);

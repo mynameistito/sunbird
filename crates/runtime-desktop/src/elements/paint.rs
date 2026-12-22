@@ -100,7 +100,12 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       }
    }
    let mut clip = None;
+   let mut original = None;
    guard("painting", || {
+      if KIND == SVG && FOUND.get().is_some() && crate::voice_preview::has_targets() {
+         // SAFETY: the live arguments of Window::paint_svg.
+         original = unsafe { voice_icon(&call.x) };
+      }
       if KIND == QUAD {
          // SAFETY: `paint_quad`'s own arguments, decoded by `paints`.
          clip = unsafe { turn_marker(&mut call.x) };
@@ -108,7 +113,12 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
    });
-   // SAFETY: the caller's call, its subject at most swapped for a copy.
+   // Keep one raster cache entry per original SVG, even across many
+   // messages. The replaced inline string owns no allocation.
+   if let Some(path) = &original {
+      call.x[2] = std::ptr::from_ref(path).addr();
+   }
+   // SAFETY: both the borrowed path and any replaced subject outlive pass.
    let out = unsafe { HOOKS[KIND].pass(&call) };
    if let Some((at, clip)) = clip {
       // SAFETY: the window's own clip, which painting a quad neither moves nor
@@ -116,6 +126,23 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       unsafe { at.write_unaligned(clip) };
    }
    out
+}
+
+/// # Safety
+/// The arguments of `Window::paint_svg(window, &bounds, &path, ...)`.
+unsafe fn voice_icon(x: &[usize; 8]) -> Option<crate::headers::SmolStr> {
+   let path = x[2] as *const u8;
+   // SAFETY: the SmolStr length byte is initialized for every variant.
+   if path.is_null() || x[1] == 0 || unsafe { path.read() } != 23 {
+      return None;
+   }
+   // SAFETY: 23 means all remaining bytes are initialized inline text.
+   let bytes = unsafe { std::slice::from_raw_parts(path.add(1), 23) };
+   let original = crate::voice_preview::asset(std::str::from_utf8(bytes).ok()?)?;
+   // SAFETY: bounds is live for this paint.
+   let rect = unsafe { (x[1] as *const Floats).read_unaligned() };
+   crate::voice_preview::paint(x[0], bytes, rect);
+   Some(crate::headers::SmolStr::borrowed(original))
 }
 
 /// Points the call's argument at a changed copy when rules match.
@@ -132,25 +159,6 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
    {
       // SAFETY: the caller's arguments of `paint_image`.
       unsafe { super::gray::paint(stack, x) };
-   }
-   if kind == SVG
-      && let Some(found) = FOUND.get()
-   {
-      let subject = found.paints.subject[SVG];
-      if x[subject] != 0 && x[1] != 0 {
-         // SAFETY: Paints::svg takes &Bounds after Window, and the decoded
-         // subject is its &Hsla. Both live until this paint returns.
-         let color = unsafe { (x[subject] as *const Floats).read_unaligned() };
-         // SAFETY: the synchronous callback reads the live SVG bounds above.
-         if let Some(actual) = crate::voice_preview::paint(window, color, || unsafe {
-            (x[1] as *const Floats).read_unaligned()
-         }) {
-            x[subject] = FLOATS.with(|cell| {
-               cell.set(actual);
-               cell.as_ptr() as usize
-            });
-         }
-      }
    }
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {

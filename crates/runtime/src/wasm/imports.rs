@@ -3655,6 +3655,7 @@ impl ui::Host for Guest {
    ) {
       participants.truncate(4);
       self.voice_preview = Some(crate::VoicePreview {
+         decorator: 0,
          label,
          user: 0,
          guild,

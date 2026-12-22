@@ -142,7 +142,10 @@ pub struct Me {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Properties {}
+pub struct Properties {
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub name: Option<String>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Role {

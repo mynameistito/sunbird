@@ -152,6 +152,35 @@ scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
    )]);
 });
 
+scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let guild = app.server();
+   let user = app.user().id();
+   guild.rename("Old");
+   app.change(Change::Streaming {
+      user,
+      server: Some(guild.id()),
+      channel: 500,
+   });
+   let before = app.redraws(Decoration::MemberName, user);
+   let headers = app.redraws(Decoration::AuthorName, user);
+   guild.rename("New");
+   app.change(Change::Streaming {
+      user:    app.user().id(),
+      server:  Some(guild.id()),
+      channel: 501,
+   });
+   assert!(app.redraws(Decoration::MemberName, user) > before);
+   assert!(app.redraws(Decoration::AuthorName, user) > headers);
+   let drawn = app.decorations(Decoration::MemberName, user);
+   assert_eq!(
+      drawn[0].voice.as_ref().unwrap().label,
+      "New  ›  Voice channel"
+   );
+});
+
 scenario!(updates_the_roster_when_someone_moves, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;

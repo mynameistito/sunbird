@@ -438,6 +438,7 @@ pub struct Piece {
 /// A member icon's channel link and Discord avatars.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoicePreview {
+   pub decorator: u64,
    pub label: String,
    pub user: u64,
    pub guild: Option<u64>,

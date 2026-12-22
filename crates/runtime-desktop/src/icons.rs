@@ -260,7 +260,10 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          unsafe { sret.write(owned) };
          return sret;
       }
-      if let Some(path) = text.filter(|path| path.starts_with(PREFIX))
+      // A cached leaf can outlive the voice paint hook.
+      if let Some(path) = text.and_then(|path| {
+         crate::voice_preview::asset(path).or_else(|| path.starts_with(PREFIX).then_some(path))
+      })
          && let Some(owned) = copy_icon(path)
       {
          // SAFETY: `sret` is the loader's result slot.

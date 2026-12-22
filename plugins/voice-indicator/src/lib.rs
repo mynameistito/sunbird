@@ -113,14 +113,16 @@ struct Call {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   calls:   HashMap<u64, Call>,
-   avatars: HashMap<u64, String>,
-   names:   HashMap<u64, String>,
-   changed: HashSet<u64>,
-   desktop: bool,
-   members: Option<Decorator>,
-   headers: Option<Decorator>,
+   hooks:      Vec<Subscription>,
+   calls:      HashMap<u64, Call>,
+   avatars:    HashMap<u64, String>,
+   names:      HashMap<u64, String>,
+   changed:    HashSet<u64>,
+   generation: u64,
+   latest:     HashMap<u64, u64>,
+   desktop:    bool,
+   members:    Option<Decorator>,
+   headers:    Option<Decorator>,
 }
 
 thread_local! {
@@ -315,10 +317,10 @@ fn unavailable(json: &Value) -> bool {
 /// Resolve only active calls, off the render path. Cache keys are padded
 /// snowflakes.
 async fn refresh() {
-   let (changed, requested) = STATE.with_borrow_mut(|state| {
+   let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
       let changed = std::mem::take(&mut state.changed);
       if !state.desktop || changed.is_empty() {
-         return (changed, Vec::new());
+         return (changed, Vec::new(), state.generation);
       }
       state.refresh_members(&changed);
       let mut active = HashSet::new();
@@ -337,8 +339,18 @@ async fn refresh() {
       }
       state.avatars.retain(|id, _| active.contains(id));
       state.names.retain(|id, _| active.contains(id));
-      (changed, requested.into_iter().collect::<Vec<_>>())
+      state.latest.retain(|id, _| active.contains(id));
+      state.generation = state.generation.wrapping_add(1);
+      for &(id, _) in &requested {
+         state.latest.insert(id, state.generation);
+      }
+      (
+         changed,
+         requested.into_iter().collect::<Vec<_>>(),
+         state.generation,
+      )
    });
+   let mut renamed = HashSet::new();
    for batch in requested.chunks(100) {
       let keys = batch
          .iter()
@@ -365,6 +377,7 @@ async fn refresh() {
          for row in rows.rows {
             if let [Cell::Text(key), Cell::Text(name), avatar] = row.as_slice()
                && let Ok(id) = key.parse()
+               && state.latest.get(&id) == Some(&generation)
                && !name.trim().is_empty()
             {
                if let Cell::Text(hash) = avatar {
@@ -372,22 +385,32 @@ async fn refresh() {
                } else {
                   state.avatars.remove(&id);
                }
-               state.names.insert(
-                  id,
-                  name
-                     .split_whitespace()
-                     .collect::<Vec<_>>()
-                     .join(" ")
-                     .chars()
-                     .take(48)
-                     .collect(),
-               );
+               let name = name
+                  .split_whitespace()
+                  .collect::<Vec<_>>()
+                  .join(" ")
+                  .chars()
+                  .take(48)
+                  .collect::<String>();
+               if state.names.get(&id) != Some(&name) {
+                  state.names.insert(id, name);
+                  renamed.insert(id);
+               }
             }
          }
       });
    }
    if !requested.is_empty() {
-      STATE.with_borrow(|state| state.refresh_members(&changed));
+      STATE.with_borrow(|state| {
+         changed.extend(
+            state
+               .calls
+               .values()
+               .filter(|call| call.guild.is_some_and(|id| renamed.contains(&id)))
+               .map(|call| call.channel),
+         );
+         state.refresh_members(&changed);
+      });
    }
 }
 
@@ -396,8 +419,8 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.2",
-   min_sunbird: "2026.12.22.0202",
+   version: "0.3.3",
+   min_sunbird: "2026.12.22.0249",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,

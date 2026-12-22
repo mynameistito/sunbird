@@ -2348,6 +2348,11 @@ impl App {
 pub struct Server(u64);
 
 impl Server {
+   /// Change the server name in the local cache.
+   pub fn rename(self, name: &str) {
+      RECORDER.discord(|discord| discord.rename_server(self.0, name));
+   }
+
    /// A new text channel in it.
    #[must_use]
    pub fn channel(self) -> Channel {
