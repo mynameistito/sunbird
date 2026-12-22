@@ -181,6 +181,22 @@ scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
    );
 });
 
+scenario!(does_not_enrich_from_another_accounts_cache, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let user = app.user();
+   user.display_name("Other account");
+   app.accounts(777, true);
+   app.change(Change::Voice {
+      user: user.id(),
+      channel: Some(500),
+   });
+   let drawn = app.decorations(Decoration::MemberName, user.id());
+   assert_eq!(drawn[0].text(), format!("{SPEAKER}\nIn Voice Chat\nPrivate call\n1 participant"));
+   assert_eq!(drawn[0].voice.as_ref().unwrap().participants, [(user.id(), None)]);
+});
+
 scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;

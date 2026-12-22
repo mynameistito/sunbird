@@ -19,6 +19,7 @@ use sunbird::plugin::{
       subscribe,
    },
    host::{
+      current_user,
       running_on,
       sleep,
    },
@@ -32,7 +33,7 @@ use sunbird::plugin::{
    },
    stores::{
       Cell,
-      sql,
+      sql_front,
    },
    types::Platform,
    ui::{
@@ -121,6 +122,7 @@ struct State {
    avatars:    HashMap<u64, String>,
    names:      HashMap<u64, String>,
    changed:    HashSet<u64>,
+   account:    Option<u64>,
    generation: u64,
    latest:     HashMap<u64, u64>,
    desktop:    bool,
@@ -137,6 +139,17 @@ fn data_uri(png: &[u8]) -> String {
 }
 
 impl State {
+   fn select_account(&mut self, account: Option<u64>) {
+      if self.account != account {
+         self.account = account;
+         self.names.clear();
+         self.avatars.clear();
+         self.latest.clear();
+         self.changed.extend(self.calls.values().map(|call| call.channel));
+         self.invalidate(None);
+      }
+   }
+
    fn invalidate(&self, user: Option<u64>) {
       for decorator in [&self.members, &self.headers].into_iter().flatten() {
          decorator.invalidate(user);
@@ -192,7 +205,8 @@ impl State {
          .map(|(&user, _)| user)
          .collect::<Vec<_>>();
       users.sort_unstable_by_key(|user| {
-         (self.names.get(user).is_none(), self.names.get(user), *user)
+         let name = self.names.get(user);
+         (name.is_none(), name, *user)
       });
       let count = users.len();
       users.truncate(4);
@@ -320,9 +334,18 @@ fn unavailable(json: &Value) -> bool {
 /// Resolve only active calls, off the render path. Cache keys are padded
 /// snowflakes.
 async fn refresh() {
+   if !STATE.with_borrow(|state| state.desktop) {
+      STATE.with_borrow_mut(|state| state.changed.clear());
+      return;
+   }
+   let account = current_user();
+   STATE.with_borrow_mut(|state| state.select_account(account));
+   let Some(account) = account else {
+      return;
+   };
    let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
       let changed = std::mem::take(&mut state.changed);
-      if !state.desktop || changed.is_empty() {
+      if changed.is_empty() {
          return (changed, Vec::new(), state.generation);
       }
       state.refresh_members(&changed);
@@ -375,7 +398,7 @@ async fn refresh() {
       );
       // Retry transient store failures even if no other voice event arrives.
       // Stop early when every requested id left or has a newer lookup.
-      let mut result = sql(query.clone(), Vec::new()).await;
+      let mut result = sql_front(account, query.clone(), Vec::new()).await;
       for delay in [100, 400] {
          if result.is_ok() {
             break;
@@ -388,7 +411,10 @@ async fn refresh() {
          }) {
             break;
          }
-         result = sql(query.clone(), Vec::new()).await;
+         result = sql_front(account, query.clone(), Vec::new()).await;
+      }
+      if current_user() != Some(account) {
+         return;
       }
       let Ok(rows) = result else {
          continue;
@@ -439,8 +465,8 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.4",
-   min_sunbird: "2026.12.22.0249",
+   version: "0.3.5",
+   min_sunbird: "2026.12.22.0508",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,
@@ -481,6 +507,11 @@ impl Plugin for VoiceIndicator {
          state.show(Hook::MessageHeaders, options.message_headers);
       });
       Ok(())
+   }
+
+   async fn account_switched(user: u64) {
+      STATE.with_borrow_mut(|state| state.select_account(Some(user)));
+      refresh().await;
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {

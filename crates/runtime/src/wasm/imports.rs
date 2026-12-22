@@ -2227,28 +2227,59 @@ impl stores::Host for Guest {
    }
 }
 
+async fn query_store<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   account: Option<u64>,
+   query: String,
+   args: Vec<String>,
+) -> Result<stores::Rows, String> {
+   let files = crate::state().ok_or("the runtime has not started")?.files_dir();
+   off_thread(&owner(accessor), move || {
+      let check = || {
+         if let Some(expected) = account
+            && !matches!(crate::platform().map(crate::Platform::front_account),
+               Some(crate::account::FrontAccount::User(user)) if user == expected)
+         {
+            return Err("foreground account unavailable".to_owned());
+         }
+         Ok(())
+      };
+      check()?;
+      let database = match account {
+         Some(user) => files.join("store").join(user.to_string()).join("cache.sqlite"),
+         None => crate::store::database(&files).map_err(|err| err.to_string())?,
+      };
+      let found = crate::store::query(&database, &query, &args).map_err(|err| err.to_string())?;
+      check()?;
+      Ok(stores::Rows {
+         columns: found.columns,
+         rows:    found
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().map(stores::Cell::from).collect())
+            .collect(),
+      })
+   })
+   .await
+   .ok_or("no thread")?
+}
+
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
       accessor: &Accessor<T, Self>,
       query: String,
       args: Vec<String>,
    ) -> Result<stores::Rows, String> {
-      let files = crate::state().ok_or("the runtime has not started")?.files_dir();
-      off_thread(&owner(accessor), move || {
-         let found = crate::store::database(&files)
-            .and_then(|database| crate::store::query(&database, &query, &args))
-            .map_err(|err| err.to_string())?;
-         Ok(stores::Rows {
-            columns: found.columns,
-            rows:    found
-               .rows
-               .into_iter()
-               .map(|row| row.into_iter().map(stores::Cell::from).collect())
-               .collect(),
-         })
-      })
-      .await
-      .ok_or("no thread")?
+      query_store(accessor, None, query, args).await
+   }
+
+   async fn sql_front(
+      accessor: &Accessor<T, Self>,
+      account: u64,
+      query: String,
+      args: Vec<String>,
+   ) -> Result<stores::Rows, String> {
+      query_store(accessor, Some(account), query, args).await
    }
 
    async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {

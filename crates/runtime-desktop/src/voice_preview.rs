@@ -107,6 +107,9 @@ struct Candidate {
 }
 
 thread_local! {
+   // Direct listeners live as long as their preview, independently of
+   // message traffic in the bounded paint registry.
+   static DIRECT: RefCell<HashMap<u64, Weak<VoicePreview>>> = RefCell::default();
    static ICONS: RefCell<HashMap<u64, Icon>> = RefCell::default();
    // A virtual list can discard a row without painting the old location.
    // Confirm a prospective hit with one fresh render before opening the card.
@@ -252,6 +255,19 @@ pub fn install(moves: phoenix_sigs::locate::scroll::MouseMove) {
    let _ = MOVES.set(moves);
 }
 
+fn register_direct(preview: &Arc<VoicePreview>) -> u64 {
+   DIRECT.with_borrow_mut(|targets| {
+      targets.retain(|_, weak| weak.strong_count() != 0);
+      let weak = Arc::downgrade(preview);
+      if let Some((&key, _)) = targets.iter().find(|(_, item)| item.ptr_eq(&weak)) {
+         return key;
+      }
+      let key = tick();
+      targets.insert(key, weak);
+      key
+   })
+}
+
 pub fn attach(div: &mut RawDiv, preview: &Arc<VoicePreview>) -> bool {
    let Some(moves) = MOVES.get().filter(|_| modal::hooked() && dispatch_ready()) else {
       return false;
@@ -264,7 +280,7 @@ pub fn attach(div: &mut RawDiv, preview: &Arc<VoicePreview>) -> bool {
    if !gpui::holds_listeners(listeners) {
       return false;
    }
-   let key = register(preview, Row::Direct);
+   let key = register_direct(preview);
    // SAFETY: Discord pushes into its live listener vector. The zero-sized
    // callback carries a registry key that is never dereferenced.
    unsafe {
@@ -311,7 +327,7 @@ unsafe fn on_move(
 }
 
 fn direct_hover(key: u64, window: usize, rect: [f32; 4]) {
-   let Some(card) = ICONS.with_borrow(|icons| icons.get(&key)?.preview.upgrade()) else {
+   let Some(card) = DIRECT.with_borrow(|targets| targets.get(&key)?.upgrade()) else {
       return;
    };
    let open = Open::new(window, card.user, card.decorator, Row::Direct, rect);
@@ -840,7 +856,11 @@ mod tests {
    #[test]
    fn dm_hover_opens_without_a_repaint_and_ignores_expired_rows() {
       let card = speaker();
-      let direct = super::register(&card, super::Row::Direct);
+      let direct = super::register_direct(&card);
+      for id in 0..=super::MAX_TARGETS {
+         super::register(&card, super::Row::Message(id as u64));
+      }
+      assert_eq!(super::register_direct(&card), direct);
       super::direct_hover(direct, 7, [10.0, 30.0, 14.0, 14.0]);
       let open = super::OPEN.take().unwrap();
       assert_eq!(
