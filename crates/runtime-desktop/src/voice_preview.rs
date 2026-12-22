@@ -327,6 +327,7 @@ impl Open {
 thread_local! {
    static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
    static LINK: Cell<Option<Destination>> = const { Cell::new(None) };
+   static LABEL: RefCell<Option<Arc<ChannelLabel>>> = const { RefCell::new(None) };
 }
 
 pub enum Snapshot {
@@ -348,6 +349,7 @@ fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
 }
 
 fn close() {
+   LABEL.take();
    LINK.set(None);
    CANDIDATE.set(None);
    if OPEN.take().is_some() {
@@ -415,6 +417,99 @@ pub unsafe fn input(window: *mut c_void, event: *const u8) {
          }
       }
    }
+}
+
+// The decorator supplies the route, but only the host can name a clickable
+// destination. Resolve just the hovered card, never on the render thread.
+struct ChannelLabel {
+   preview: Weak<VoicePreview>,
+   name:    OnceLock<String>,
+}
+
+impl ChannelLabel {
+   fn display(card: &Arc<VoicePreview>) -> String {
+      let label = LABEL.with_borrow_mut(|slot| {
+         let preview = Arc::downgrade(card);
+         if let Some(label) = slot.as_ref().filter(|label| label.preview.ptr_eq(&preview)) {
+            return label.clone();
+         }
+         let label = Arc::new(Self {
+            preview,
+            name: OnceLock::new(),
+         });
+         *slot = Some(label.clone());
+         Self::request(Arc::downgrade(&label));
+         label
+      });
+      label.name.get().cloned().unwrap_or_else(|| {
+         let kind = if card.guild.is_some() {
+            "Channel"
+         } else {
+            "DM"
+         };
+         format!("{kind} {}", card.channel)
+      })
+   }
+
+   fn request(label: Weak<Self>) {
+      use std::sync::mpsc;
+      static WORKER: OnceLock<Option<mpsc::Sender<Weak<ChannelLabel>>>> = OnceLock::new();
+      let worker = WORKER.get_or_init(|| {
+         let (tx, rx) = mpsc::channel::<Weak<Self>>();
+         std::thread::Builder::new()
+            .name("voice-label".to_owned())
+            .spawn(move || {
+               for pending in rx {
+                  let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade())
+                  else {
+                     continue;
+                  };
+                  if let Some(name) = channel_name(&card)
+                     && let Some(active) = pending.upgrade()
+                  {
+                     let _ = active.name.set(name);
+                     modal::refresh_overlays();
+                  }
+               }
+            })
+            .map_err(|err| log::warn!("voice label worker: {err}"))
+            .ok()?;
+         Some(tx)
+      });
+      if let Some(tx) = worker {
+         let _ = tx.send(label);
+      }
+   }
+}
+
+fn channel_name(card: &VoicePreview) -> Option<String> {
+   use phoenix_runtime::store;
+   let db = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
+   let guild = format!("{:020}", card.guild.unwrap_or(0));
+   let key = format!("{guild}:{:020}", card.channel);
+   let rows = store::query(
+      &db,
+      "SELECT json_extract(CAST(c.v AS TEXT), '$.name') AS channel, json_extract(CAST(g.v AS \
+       TEXT), '$.properties.name') AS guild FROM channels c LEFT JOIN guilds g ON g.k = ?2 WHERE \
+       c.k = ?1",
+      &[key, guild],
+   )
+   .ok()?;
+   let name = rows
+      .first("channel")?
+      .text()?
+      .split_whitespace()
+      .collect::<Vec<_>>()
+      .join(" ");
+   if name.is_empty() {
+      return None;
+   }
+   if let Some(server) = rows.first("guild").and_then(store::Cell::text)
+      && server.chars().count() + name.chars().count() <= 26
+   {
+      return Some(format!("{server}  ›  {name}"));
+   }
+   Some(name)
 }
 
 // Listener data is one machine word. Bind it to the whole displayed
@@ -562,7 +657,7 @@ pub fn build() -> Option<RawDiv> {
       card,
       gpui::text_line("In Voice Chat", text, 13.0, Some(700.0))?,
    );
-   let mut channel = gpui::text_line(&preview.label, text, 13.0, Some(600.0))?;
+   let mut channel = gpui::text_line(&ChannelLabel::display(&preview), text, 13.0, Some(600.0))?;
    gpui::style_div(&mut channel, |s| {
       s.clip_name_suffix();
       s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
@@ -691,6 +786,9 @@ mod tests {
          participants: Vec::new(),
          total:        1,
       };
+      // A decorator's arbitrary label must never become the link text.
+      let untrusted = std::sync::Arc::new(card.clone());
+      assert_eq!(super::ChannelLabel::display(&untrusted), "Channel 41");
       assert_eq!(link(&card), "discord://-/channels/22/41");
       let token = super::Destination::bind(&card);
       assert!(super::Destination::accepts(token, &card));
