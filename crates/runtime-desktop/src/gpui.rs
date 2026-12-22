@@ -3021,10 +3021,6 @@ fn inline_row_weighted(
    let icon_size = zoomed(size);
    let mut row = b.h_row_gap(zoomed(4.0), false);
    for (index, piece) in pieces.iter().enumerate() {
-      let (fallback, tooltip) = match (name_run, piece.text.split_once('\n')) {
-         (Some(run), Some((text, label))) if !piece.icons.is_empty() => (text, Some((run, label))),
-         _ => (piece.text.as_str(), None),
-      };
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut anchored = false;
@@ -3064,21 +3060,18 @@ fn inline_row_weighted(
             anchored |= marked;
             b.push_any(&mut icons, &mut element);
          }
-         // The row scopes element IDs. Keep changing labels out of the intern
-         // table.
-         if anchored {
-            row = b.push_div(row, icons);
-         } else if let Some((run, label)) = tooltip {
+         // Retained native tooltips cannot revalidate account details.
+         if !anchored && piece.voice.is_some() && let Some(run) = name_run {
             let id = format!("sunbird-name-{run}-{index}");
-            if let Some(mut tip) = crate::composer::buttons::with_tooltip(icons, &id, label) {
+            if let Some(mut tip) = crate::composer::buttons::with_tooltip(icons, &id, "In Voice Chat") {
                b.push_any(&mut row, &mut tip);
             }
          } else {
             row = b.push_div(row, icons);
          }
-      } else if !fallback.is_empty()
+      } else if !piece.text.is_empty()
          && let Some(line) = b.text_line_sized(
-            fallback,
+            &piece.text,
             hsla,
             zoomed(font_px),
             zoomed(font_px + 4.0),

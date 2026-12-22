@@ -1316,7 +1316,6 @@ mod tests {
                user,
                guild: Some(12),
                channel,
-               label: channel.to_string(),
                participants: Vec::new(),
                total: 1,
             })),

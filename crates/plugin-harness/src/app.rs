@@ -1730,11 +1730,6 @@ impl App {
       RECORDER.switch_after_front_read(user);
    }
 
-   /// Wait for the scheduled read without performing a foreground lookup ourselves.
-   pub fn wait_for_front_read(&self) {
-      self.wait_until("scheduled foreground read", |_| !RECORDER.front_read_pending());
-   }
-
    /// The front user and whether another client is signed in at the same time.
    pub fn accounts(&self, front: u64, parallel: bool) {
       RECORDER.accounts(front, parallel);
@@ -2114,17 +2109,6 @@ impl App {
       .unwrap();
    }
 
-   /// Number of store queries attempted, including failed queries.
-   #[must_use]
-   pub fn query_count(&self) -> usize {
-      self.session.trace().iter().filter(|line| line.starts_with("query ")).count()
-   }
-
-   /// Simulate a transient SQLite error on the next store query.
-   pub fn fail_next_query(&self) {
-      RECORDER.fail_next_query();
-   }
-
    /// Enables the plugin with two arrivals, one just before its first cache
    /// read and one while the result is still outstanding.
    ///
@@ -2382,11 +2366,6 @@ impl App {
 pub struct Server(u64);
 
 impl Server {
-   /// Change the server name in the local cache.
-   pub fn rename(self, name: &str) {
-      RECORDER.discord(|discord| discord.rename_server(self.0, name));
-   }
-
    /// A new text channel in it.
    #[must_use]
    pub fn channel(self) -> Channel {

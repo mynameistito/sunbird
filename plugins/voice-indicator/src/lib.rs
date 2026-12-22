@@ -1,6 +1,7 @@
 use std::{
    cell::RefCell,
    collections::{
+      BTreeSet,
       HashMap,
       HashSet,
    },
@@ -31,10 +32,6 @@ use sunbird::plugin::{
    log::{
       Level,
       write,
-   },
-   stores::{
-      Cell,
-      sql_front,
    },
    types::Platform,
    ui::{
@@ -82,9 +79,7 @@ enum Hook {
    CallDelete,
    MemberList,
    MessageHeaders,
-   Retry,
    Recheck,
-   Restore,
 }
 
 const RED: u32 = 0xFFF2_3F43;
@@ -120,21 +115,22 @@ struct Call {
 }
 
 #[derive(Default)]
+struct Roster {
+   calls:    HashMap<u64, Call>,
+   channels: HashMap<u64, BTreeSet<u64>>,
+   changed:  HashSet<u64>,
+   moved:    HashSet<u64>,
+}
+
+#[derive(Default)]
 struct State {
-   hooks:      Vec<Subscription>,
-   calls:      HashMap<u64, Call>,
-   background: HashMap<u64, HashMap<u64, Call>>,
-   refused:    HashSet<(u64, bool)>,
-   avatars:    HashMap<u64, String>,
-   names:      HashMap<u64, String>,
-   changed:    HashSet<u64>,
-   account:    Option<u64>,
-   retry:      Option<u64>,
-   generation: u64,
-   latest:     HashMap<u64, u64>,
-   desktop:    bool,
-   members:    Option<Decorator>,
-   headers:    Option<Decorator>,
+   hooks:   Vec<Subscription>,
+   rosters: HashMap<Option<u64>, Roster>,
+   refused: HashSet<(u64, bool)>,
+   account: Option<u64>,
+   desktop: bool,
+   members: Option<Decorator>,
+   headers: Option<Decorator>,
 }
 
 thread_local! {
@@ -145,7 +141,7 @@ fn data_uri(png: &[u8]) -> String {
    format!("data:image/png;base64,{}", STANDARD.encode(png))
 }
 
-impl State {
+impl Roster {
    fn apply_event(&mut self, tag: Hook, json: &Value) {
       match tag {
          Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => self.read(json, None),
@@ -191,138 +187,31 @@ impl State {
       }
    }
 
-   fn select_account(&mut self, account: Option<u64>) {
-      if self.account != account {
-         // Keep only raw voice states for inactive clients. Names and
-         // portraits must be looked up again in the selected cache.
-         if let Some(previous) = self.account
-            && !self.calls.is_empty()
-         {
-            self
-               .background
-               .insert(previous, std::mem::take(&mut self.calls));
-         }
-         self.account = account;
-         self.names.clear();
-         self.avatars.clear();
-         self.latest.clear();
-         self.calls = account
-            .and_then(|id| self.background.remove(&id))
-            .unwrap_or_default();
-         self.refused.clear();
-         self.retry = None;
-         self.changed = self.calls.values().map(|call| call.channel).collect();
-         if !self.changed.is_empty() {
-            defer(Hook::Restore.into(), self.generation);
-         }
-         self.invalidate(None);
-      }
-   }
-
-   fn retry_channels(&mut self, generation: u64, channels: impl IntoIterator<Item = u64>) {
-      self.changed.extend(channels);
-      if !self.changed.is_empty() && self.retry.is_none() {
-         self.retry = Some(generation);
-         defer(Hook::Retry.into(), generation);
-      }
-   }
-
-   fn invalidate(&self, user: Option<u64>) {
-      for decorator in [&self.members, &self.headers].into_iter().flatten() {
-         decorator.invalidate(user);
-      }
-   }
-
    fn track(&mut self, user: u64, call: Option<Call>) {
       let before = match call {
          Some(call) => self.calls.insert(user, call),
          None => self.calls.remove(&user),
       };
-      if before != call {
-         self.invalidate(Some(user));
-         if before.map(|c| c.channel) != call.map(|c| c.channel) {
-            self
-               .changed
-               .extend(before.into_iter().chain(call).map(|c| c.channel));
-         }
+      if before == call {
+         return;
       }
-   }
-
-   fn refresh_members(&self, channels: &HashSet<u64>) {
-      for members in [&self.members, &self.headers].into_iter().flatten() {
-         for (&user, call) in &self.calls {
-            if channels.contains(&call.channel) {
-               members.invalidate(Some(user));
+      self.changed.insert(user);
+      if before.map(|c| c.channel) == call.map(|c| c.channel) {
+         return;
+      }
+      if let Some(old) = before {
+         self.moved.insert(old.channel);
+         if let Some(users) = self.channels.get_mut(&old.channel) {
+            users.remove(&user);
+            if users.is_empty() {
+               self.channels.remove(&old.channel);
             }
          }
       }
-   }
-
-   fn tooltip(&self, call: Call) -> Option<String> {
-      let fallback = if call.guild.is_some() {
-         "Voice channel"
-      } else {
-         "Private call"
-      };
-      let channel = self
-         .names
-         .get(&call.channel)
-         .map_or(fallback, String::as_str);
-      // Keep the channel visible when the server would fill the link.
-      let label = match call.guild.and_then(|id| self.names.get(&id)) {
-         Some(server) if server.chars().count() + channel.chars().count() <= 26 => {
-            format!("{server}  ›  {channel}")
-         },
-         _ => channel.to_owned(),
-      };
-      let mut users = self
-         .calls
-         .iter()
-         .filter(|(_, other)| other.channel == call.channel)
-         .map(|(&user, _)| user)
-         .collect::<Vec<_>>();
-      users.sort_unstable_by_key(|user| {
-         let name = self.names.get(user);
-         (name.is_none(), name, *user)
-      });
-      let count = users.len();
-      users.truncate(8);
-      let participants = users
-         .iter()
-         .map(|&user| (user, self.avatars.get(&user).cloned()))
-         .collect::<Vec<_>>();
-      if !voice_preview(
-         self.account?,
-         call.guild,
-         call.channel,
-         &label,
-         &participants,
-         u32::try_from(count).unwrap_or(u32::MAX),
-      ) {
-         return None;
+      if let Some(new) = call {
+         self.moved.insert(new.channel);
+         self.channels.entry(new.channel).or_default().insert(user);
       }
-      let mut label = format!("In Voice Chat\n{label}");
-      let people = users
-         .iter()
-         .filter_map(|user| self.names.get(user).map(String::as_str))
-         .collect::<Vec<_>>();
-      label.push('\n');
-      if people.is_empty() {
-         label.push_str(&format!(
-            "{count} {}",
-            if count == 1 {
-               "participant"
-            } else {
-               "participants"
-            }
-         ));
-      } else {
-         label.push_str(&people.join(", "));
-         if count > people.len() {
-            label.push_str(&format!(" +{}", count - people.len()));
-         }
-      }
-      Some(label)
    }
 
    fn end(&mut self, ended: impl Fn(&Call) -> bool) {
@@ -359,6 +248,22 @@ impl State {
             }
          },
          _ => {},
+      }
+   }
+}
+
+impl State {
+   fn invalidate(&self, user: Option<u64>) {
+      for decorator in [&self.members, &self.headers].into_iter().flatten() {
+         decorator.invalidate(user);
+      }
+   }
+
+   fn select_account(&mut self, account: Option<u64>) {
+      if self.desktop && self.account != account {
+         self.account = account;
+         self.refused.clear();
+         self.invalidate(None);
       }
    }
 
@@ -411,165 +316,13 @@ fn unavailable(json: &Value) -> bool {
    json.get("unavailable").and_then(|flag| flag.boolean()) == Some(true)
 }
 
-/// Resolve only active calls, off the render path. Cache keys are padded
-/// snowflakes.
-async fn refresh() {
-   if !STATE.with_borrow(|state| state.desktop) {
-      STATE.with_borrow_mut(|state| state.changed.clear());
-      return;
-   }
-   let Some(account) = STATE.with_borrow(|state| state.account) else {
-      return;
-   };
-   let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
-      state.retry = None;
-      let changed = std::mem::take(&mut state.changed);
-      if changed.is_empty() {
-         return (changed, Vec::new(), state.generation);
-      }
-      state.refresh_members(&changed);
-      let mut active = HashSet::new();
-      let mut requested = HashSet::new();
-      for (&user, call) in &state.calls {
-         active.extend([user, call.channel]);
-         active.extend(call.guild);
-
-         if changed.contains(&call.channel) {
-            requested.insert((user, 0));
-            requested.insert((call.channel, call.guild.unwrap_or(0)));
-            if let Some(guild) = call.guild {
-               requested.insert((guild, 0));
-            }
-         }
-      }
-      state.avatars.retain(|id, _| active.contains(id));
-      state.names.retain(|id, _| active.contains(id));
-      state.latest.retain(|id, _| active.contains(id));
-      state.generation = state.generation.wrapping_add(1);
-      for &(id, _) in &requested {
-         state.latest.insert(id, state.generation);
-      }
-      (
-         changed,
-         requested.into_iter().collect::<Vec<_>>(),
-         state.generation,
-      )
-   });
-   let mut renamed = HashSet::new();
-   for batch in requested.chunks(100) {
-      let keys = batch
-         .iter()
-         .map(|(id, _)| format!("'{id:020}'"))
-         .collect::<Vec<_>>()
-         .join(",");
-      let channels = batch
-         .iter()
-         .map(|(id, guild)| format!("'{guild:020}:{id:020}'"))
-         .collect::<Vec<_>>()
-         .join(",");
-      let query = format!(
-         "SELECT k, coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v \
-          AS TEXT), '$.username')), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k \
-          IN ({keys}) UNION ALL SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), \
-          NULL FROM guilds WHERE k IN ({keys}) UNION ALL SELECT substr(k,-20), \
-          json_extract(CAST(v AS TEXT), '$.name'), NULL FROM channels WHERE k IN ({channels}) OR \
-          k IN ({keys})"
-      );
-      // Retry transient store failures even if no other voice event arrives.
-      // Stop early when every requested id left or has a newer lookup.
-      let mut result = sql_front(account, query.clone(), Vec::new()).await;
-      for delay in [100, 400, 1000] {
-         if result.is_ok() {
-            break;
-         }
-         sleep(delay).await;
-         if !STATE.with_borrow(|state| {
-            batch
-               .iter()
-               .any(|(id, _)| state.latest.get(id) == Some(&generation))
-         }) {
-            break;
-         }
-         result = sql_front(account, query.clone(), Vec::new()).await;
-      }
-      let Some(rows) = result.ok().filter(|_| current_user() == Some(account)) else {
-         // Cached rows may never render again. Coalesce failed batches
-         // into one timer, retired by a new refresh or account switch.
-         STATE.with_borrow_mut(|state| {
-            if batch
-               .iter()
-               .any(|(id, _)| state.latest.get(id) == Some(&generation))
-            {
-               state.retry_channels(generation, changed.iter().copied());
-            }
-         });
-         continue;
-      };
-      STATE.with_borrow_mut(|state| {
-         // A successful SELECT can precede the cache write. Only require
-         // user rows, since DMs and unnamed channels need not have names.
-         let mut missing = batch
-            .iter()
-            .filter_map(|&(id, _)| {
-               (state.calls.contains_key(&id) && state.latest.get(&id) == Some(&generation))
-                  .then_some(id)
-            })
-            .collect::<HashSet<_>>();
-         for row in rows.rows {
-            if let [Cell::Text(key), Cell::Text(name), avatar] = row.as_slice()
-               && let Ok(id) = key.parse()
-               && state.latest.get(&id) == Some(&generation)
-               && !name.trim().is_empty()
-            {
-               missing.remove(&id);
-               if let Cell::Text(hash) = avatar {
-                  state.avatars.insert(id, hash.clone());
-               } else {
-                  state.avatars.remove(&id);
-               }
-               let name = name
-                  .split_whitespace()
-                  .collect::<Vec<_>>()
-                  .join(" ")
-                  .chars()
-                  .take(48)
-                  .collect::<String>();
-               if state.names.get(&id) != Some(&name) {
-                  state.names.insert(id, name);
-                  renamed.insert(id);
-               }
-            }
-         }
-         if !missing.is_empty() {
-            let channels = missing
-               .iter()
-               .map(|id| state.calls[id].channel)
-               .collect::<Vec<_>>();
-            state.retry_channels(generation, channels);
-         }
-      });
-   }
-   if !requested.is_empty() {
-      STATE.with_borrow(|state| {
-         changed.extend(
-            state
-               .calls
-               .values()
-               .filter(|call| call.guild.is_some_and(|id| renamed.contains(&id)))
-               .map(|call| call.channel),
-         );
-         state.refresh_members(&changed);
-      });
-   }
-}
-
 struct VoiceIndicator;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.11",
-   min_sunbird: "2026.12.22.0653",
+   version: "0.3.12",
+   min_sunbird: "2026.12.22.0724",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,
@@ -619,100 +372,80 @@ impl Plugin for VoiceIndicator {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      let desktop = STATE.with_borrow(|state| state.desktop);
-      let source = if desktop {
-         // Session snapshots without a store can belong to any connected
-         // client. They cannot replace or clear a particular roster.
-         let Some(owner) = payload.source_account() else {
-            return;
-         };
-         Some(owner)
-      } else {
-         None
-      };
       let json = payload.json();
-      let active = STATE.with_borrow_mut(|state| {
-         if let Some(owner) = source {
+      STATE.with_borrow_mut(|state| {
+         let owner = if state.desktop {
+            // A session snapshot without a known source cannot clear another
+            // client's calls.
+            let Some(account) = payload.source_account() else {
+               return;
+            };
             state.select_account(current_user());
-            if state.account != Some(owner) {
-               // No decorators or cache access for background deltas.
-               let mut inactive = State {
-                  calls: state.background.remove(&owner).unwrap_or_default(),
-                  ..State::default()
-               };
-               inactive.apply_event(tag, &json);
-               if !inactive.calls.is_empty() {
-                  state.background.insert(owner, inactive.calls);
+            Some(account)
+         } else {
+            None
+         };
+         let roster = state.rosters.entry(owner).or_default();
+         roster.apply_event(tag, &json);
+         // Batch changes so a snapshot invalidates each affected row only once.
+         if state.desktop && owner == state.account {
+            for channel in roster.moved.drain() {
+               if let Some(users) = roster.channels.get(&channel) {
+                  roster.changed.extend(users);
                }
-               return false;
             }
          }
-         state.apply_event(tag, &json);
-         true
+         roster.moved.clear();
+         if owner == state.account {
+            for user in std::mem::take(&mut roster.changed) {
+               state.invalidate(Some(user));
+            }
+         } else {
+            roster.changed.clear();
+         }
       });
-      if active {
-         refresh().await;
-      }
    }
 
-   async fn deferred(tag: Hook, generation: u64) {
-      match tag {
-         Hook::Restore if STATE.with_borrow(|state| state.generation == generation) => {
-            refresh().await
-         },
-         Hook::Recheck => {
-            sleep(1500).await;
-            STATE.with_borrow_mut(|state| {
-               for (user, _) in std::mem::take(&mut state.refused) {
-                  state.invalidate(Some(user));
-               }
-            });
-         },
-         Hook::Retry => {
-            loop {
-               sleep(5000).await;
-               if !STATE.with_borrow(|state| state.retry == Some(generation)) {
-                  break;
-               }
-               if STATE.with_borrow(|state| state.account == current_user()) {
-                  refresh().await;
-                  break;
-               }
+   async fn deferred(tag: Hook, _id: u64) {
+      if tag == Hook::Recheck {
+         sleep(1500).await;
+         STATE.with_borrow_mut(|state| {
+            for (user, _) in std::mem::take(&mut state.refused) {
+               state.invalidate(Some(user));
             }
-         },
-         _ => {},
+         });
       }
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let (call, tooltip) = STATE.with_borrow_mut(|state| {
-         // A retained row can draw before the account callback arrives.
-         if state.desktop
-            && (state.calls.contains_key(&id)
-               || state
-                  .background
-                  .values()
-                  .any(|calls| calls.contains_key(&id)))
-         {
+      let call = STATE.with_borrow_mut(|state| {
+         if state.desktop && state.rosters.values().any(|r| r.calls.contains_key(&id)) {
             state.select_account(current_user());
          }
-         let call = *state.calls.get(&id)?;
-         let tooltip = if state.desktop {
-            let label = state.tooltip(call);
-            let key = (id, tag == Hook::MemberList);
-            if label.is_none() {
-               if state.refused.is_empty() {
-                  defer(Hook::Recheck.into(), 0);
-               }
-               state.refused.insert(key);
-            } else {
-               state.refused.remove(&key);
-            }
-            label.filter(|_| tag == Hook::MemberList)
+         let roster = state.rosters.get(&state.account)?;
+         let call = *roster.calls.get(&id)?;
+         if !state.desktop {
+            return Some(call);
+         }
+         let users = roster.channels.get(&call.channel)?;
+         let visible = users.iter().take(8).copied().collect::<Vec<_>>();
+         let accepted = voice_preview(
+            state.account?,
+            call.guild,
+            call.channel,
+            &visible,
+            u32::try_from(users.len()).unwrap_or(u32::MAX),
+         );
+         let key = (id, tag == Hook::MemberList);
+         if accepted {
+            state.refused.remove(&key);
          } else {
-            None
-         };
-         Some((call, tooltip))
+            if state.refused.is_empty() {
+               defer(Hook::Recheck.into(), 0);
+            }
+            state.refused.insert(key);
+         }
+         Some(call)
       })?;
       // Discord shows deafened over muted.
       let (look, color, text) = if call.deafened {
@@ -732,7 +465,7 @@ impl Plugin for VoiceIndicator {
       };
       Some(Rendered {
          pieces: vec![Piece {
-            text: tooltip.map_or_else(|| text.to_owned(), |label| format!("{text}\n{label}")),
+            text: text.to_owned(),
             color,
             icons: vec![Glyph {
                art: GlyphArt::Svg(art),

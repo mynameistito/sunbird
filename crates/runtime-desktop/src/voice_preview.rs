@@ -668,7 +668,7 @@ fn channel_details(card: &VoicePreview) -> Option<Details> {
    let mut users = card
       .participants
       .iter()
-      .map(|(id, _)| format!("{id:020}"))
+      .map(|id| format!("{id:020}"))
       .collect::<Vec<_>>();
    if users.is_empty() {
       users.push(format!("{:020}", card.user));
@@ -920,12 +920,12 @@ fn participant_row(preview: &VoicePreview, details: &Details) -> Option<RawDiv> 
    let mut people = gpui::h_row(0.0, false)?;
    speaker_icon(&mut people, 18.0, color_to_hsla(pal.text_muted, None));
    let mut drawn = 0;
-   for (user, hash) in &preview.participants {
+   for user in &preview.participants {
       let url = details
          .portraits
          .get(user)
          .cloned()
-         .unwrap_or_else(|| avatar(*user, hash.as_deref()));
+         .unwrap_or_else(|| avatar(*user, None));
       let Some(mut img) = gpui::image_any(&url, 24.0, 24.0, 12.0) else {
          continue;
       };
@@ -1026,7 +1026,6 @@ mod tests {
          account:      1,
          source:       "voice-indicator".to_owned(),
          decorator:    12,
-         label:        "General".to_owned(),
          user:         9,
          guild:        Some(22),
          channel:      41,
@@ -1192,20 +1191,9 @@ mod tests {
 
    #[test]
    fn channel_links_preserve_the_call_context() {
-      let mut card = VoicePreview {
-         account:      1,
-         source:       "voice-indicator".to_owned(),
-         decorator:    12,
-         label:        "General".to_owned(),
-         user:         8,
-         guild:        Some(22),
-         channel:      41,
-         participants: Vec::new(),
-         total:        1,
-      };
-      // A decorator's arbitrary label must never become the link text.
-      let untrusted = std::sync::Arc::new(card.clone());
-      assert_eq!(super::ChannelLabel::display(&untrusted).name, "Channel 41");
+      let preview = speaker();
+      assert_eq!(super::ChannelLabel::display(&preview).name, "Channel 41");
+      let mut card = (*preview).clone();
       assert_eq!(link(&card), "discord://-/channels/22/41");
       let token = super::Destination::bind(&card);
       assert!(super::Destination::accepts(token, &card));
