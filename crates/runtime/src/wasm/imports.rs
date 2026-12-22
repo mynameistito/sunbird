@@ -3693,8 +3693,12 @@ impl ui::Host for Guest {
       if !self.plugin.permissions.allows(Permission::Gateway) {
          return;
       }
+      let Some(account) = crate::account::foreground_user() else {
+         return;
+      };
       participants.truncate(4);
       self.voice_preview = Some(crate::VoicePreview {
+         account,
          source: self.plugin.name.clone(),
          decorator: 0,
          label,

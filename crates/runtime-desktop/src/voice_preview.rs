@@ -438,12 +438,22 @@ pub enum Snapshot {
    Ready(Arc<VoicePreview>),
 }
 
+impl Snapshot {
+   fn for_account(self, account: Option<u64>) -> Self {
+      match self {
+         Self::Ready(card) if Some(card.account) != account => Self::Gone,
+         other => other,
+      }
+   }
+}
+
 fn preview_for(open: Open) -> Snapshot {
    open
       .row
       .place()
       .decorations()
       .voice(open.user, open.decorator)
+      .for_account(phoenix_runtime::account::foreground_user())
 }
 
 fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
@@ -609,10 +619,10 @@ impl ChannelLabel {
 fn channel_name(card: &VoicePreview) -> Option<String> {
    use phoenix_runtime::store;
    let files = phoenix_runtime::state()?.files_dir();
-   let account = store::front_account(&files)?
-      .parse::<u64>()
-      .ok()?
-      .to_string();
+   let account = card.account.to_string();
+   if store::front_account(&files).as_ref() != Some(&account) {
+      return None;
+   }
    let db = files.join("store").join(&account).join("cache.sqlite");
    let guild = format!("{:020}", card.guild.unwrap_or(0));
    let key = format!("{guild}:{:020}", card.channel);
@@ -648,14 +658,21 @@ fn channel_name(card: &VoicePreview) -> Option<String> {
 // route and retire the token when the card closes or changes destination.
 #[derive(Clone, Copy)]
 struct Destination {
-   token:   u64,
-   guild:   Option<u64>,
-   channel: u64,
+   account:   u64,
+   user:      u64,
+   decorator: u64,
+   token:     u64,
+   guild:     Option<u64>,
+   channel:   u64,
 }
 
 impl Destination {
    fn matches(self, card: &VoicePreview) -> bool {
-      self.guild == card.guild && self.channel == card.channel
+      self.account == card.account
+         && self.user == card.user
+         && self.decorator == card.decorator
+         && self.guild == card.guild
+         && self.channel == card.channel
    }
 
    fn bind(card: &VoicePreview) -> u64 {
@@ -664,6 +681,9 @@ impl Destination {
       }
       let token = tick();
       LINK.set(Some(Self {
+         account: card.account,
+         user: card.user,
+         decorator: card.decorator,
          token,
          guild: card.guild,
          channel: card.channel,
@@ -717,8 +737,13 @@ unsafe fn on_press(
          return;
       }
       let Some(open) = OPEN.get() else { return };
-      let Snapshot::Ready(preview) = preview_for(open) else {
-         return;
+      let preview = match preview_for(open) {
+         Snapshot::Ready(card) => card,
+         Snapshot::Pending => return,
+         Snapshot::Gone => {
+            close();
+            return;
+         },
       };
       if !Destination::accepts(data as u64, &preview) {
          return;
@@ -728,6 +753,9 @@ unsafe fn on_press(
       // SAFETY: this callback runs during the live App's input dispatch.
       unsafe { modal::stop_propagation(app) };
       let launch = move || {
+         if phoenix_runtime::account::foreground_user() != Some(preview.account) {
+            return;
+         }
          #[cfg(windows)]
          let current: Option<Opener> = Some(crate::open_in_phoenix);
          #[cfg(not(windows))]
@@ -853,6 +881,7 @@ mod tests {
 
    fn speaker() -> std::sync::Arc<VoicePreview> {
       std::sync::Arc::new(VoicePreview {
+         account:      1,
          source:       "voice-indicator".to_owned(),
          decorator:    12,
          label:        "General".to_owned(),
@@ -964,8 +993,34 @@ mod tests {
    }
 
    #[test]
+   fn cached_cards_and_press_tokens_cannot_cross_accounts() {
+      use super::{
+         Destination,
+         Snapshot,
+      };
+      let card = speaker();
+      let token = Destination::bind(&card);
+      for account in [None, Some(2)] {
+         assert!(matches!(
+            Snapshot::Ready(card.clone()).for_account(account),
+            Snapshot::Gone
+         ));
+      }
+      assert!(matches!(
+         Snapshot::Ready(card.clone()).for_account(Some(1)),
+         Snapshot::Ready(_)
+      ));
+      let mut replacement = (*card).clone();
+      replacement.account = 2;
+      assert!(!Destination::accepts(token, &replacement));
+      assert_ne!(Destination::bind(&replacement), token);
+      super::close();
+   }
+
+   #[test]
    fn channel_links_preserve_the_call_context() {
       let mut card = VoicePreview {
+         account:      1,
          source:       "voice-indicator".to_owned(),
          decorator:    12,
          label:        "General".to_owned(),
