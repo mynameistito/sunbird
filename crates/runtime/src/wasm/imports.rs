@@ -3653,8 +3653,14 @@ impl ui::Host for Guest {
       mut participants: Vec<(u64, Option<String>)>,
       total: u32,
    ) {
+      // The desktop resolves the destination from the local store. Both
+      // stores and gateway imports require this permission.
+      if !self.plugin.permissions.allows(Permission::Gateway) {
+         return;
+      }
       participants.truncate(4);
       self.voice_preview = Some(crate::VoicePreview {
+         source: self.plugin.name.clone(),
          decorator: 0,
          label,
          user: 0,

@@ -1310,6 +1310,7 @@ mod tests {
       let speaker = |channel| {
          RenderedAccessory {
             voice: Some(std::sync::Arc::new(phoenix_runtime::VoicePreview {
+               source: "voice-indicator".to_owned(),
                decorator: 1,
                user,
                guild: Some(12),

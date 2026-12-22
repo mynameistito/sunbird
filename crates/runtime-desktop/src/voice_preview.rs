@@ -53,12 +53,19 @@ pub fn invalidate(user: Option<u64>) {
 
 static PRESS: RcFnVtbl = RcFnVtbl::zst(on_press as *const c_void);
 
-pub fn wanted() -> bool {
+fn dispatch_ready() -> bool {
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   let dispatch = crate::gpui_shortcuts::ready();
+   {
+      crate::gpui_shortcuts::ready()
+   }
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   let dispatch = false;
-   dispatch
+   {
+      false
+   }
+}
+
+pub fn wanted() -> bool {
+   dispatch_ready()
       && (phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MemberName)
          || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::AuthorName))
       && modal::hooked()
@@ -68,6 +75,7 @@ pub fn wanted() -> bool {
 // Rows can be recycled independently of their cached author.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+   Direct,
    Member,
    Message(u64),
 }
@@ -75,7 +83,7 @@ enum Row {
 impl Row {
    const fn place(self) -> crate::members::Place {
       match self {
-         Self::Member => crate::members::Place::Members,
+         Self::Direct | Self::Member => crate::members::Place::Members,
          Self::Message(_) => crate::members::Place::Headers,
       }
    }
@@ -233,6 +241,84 @@ fn register(preview: &Arc<VoicePreview>, row: Row) -> u64 {
       });
       touched
    })
+}
+
+// Unlike static member nodes, DM rows expose a live Div hitbox. Use it
+// directly so a cached row need not paint again to confirm a hover.
+static MOVES: OnceLock<phoenix_sigs::locate::scroll::MouseMove> = OnceLock::new();
+static MOVE: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
+
+pub fn install(moves: phoenix_sigs::locate::scroll::MouseMove) {
+   let _ = MOVES.set(moves);
+}
+
+pub fn attach(div: &mut RawDiv, preview: &Arc<VoicePreview>) -> bool {
+   let Some(moves) = MOVES.get().filter(|_| modal::hooked() && dispatch_ready()) else {
+      return false;
+   };
+   let Some(interactivity) = modal::interactivity(div) else {
+      return false;
+   };
+   // SAFETY: the move locator validated this vector offset in Interactivity.
+   let listeners = unsafe { interactivity.add(moves.listeners) };
+   if !gpui::holds_listeners(listeners) {
+      return false;
+   }
+   let key = register(preview, Row::Direct);
+   // SAFETY: Discord pushes into its live listener vector. The zero-sized
+   // callback carries a registry key that is never dereferenced.
+   unsafe {
+      gpui::push_listener(
+         moves.push,
+         listeners.cast(),
+         key as *mut u8,
+         &raw const MOVE,
+      );
+   }
+   true
+}
+
+unsafe fn on_move(
+   data: *const u8,
+   event: *const u8,
+   phase: u8,
+   hitbox: *const u8,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      let Some(moves) = MOVES.get().filter(|_| phase == modal::PHASE_CAPTURE) else {
+         return;
+      };
+      // SAFETY: GPUI supplies the live MouseMoveEvent and Hitbox. Their
+      // offsets come from the same locator as the listener vector.
+      let (point, rect) = unsafe {
+         (
+            event
+               .add(moves.position)
+               .cast::<[f32; 2]>()
+               .read_unaligned(),
+            hitbox
+               .add(moves.hitbox_bounds)
+               .cast::<[f32; 4]>()
+               .read_unaligned(),
+         )
+      };
+      if inside(rect, point) && modal::hovered(hitbox.cast(), window) {
+         direct_hover(data as u64, window as usize, rect);
+      }
+   });
+}
+
+fn direct_hover(key: u64, window: usize, rect: [f32; 4]) {
+   let Some(card) = ICONS.with_borrow(|icons| icons.get(&key)?.preview.upgrade()) else {
+      return;
+   };
+   let open = Open::new(window, card.user, card.decorator, Row::Direct, rect);
+   CANDIDATE.set(None);
+   if OPEN.replace(Some(open)) != Some(open) {
+      modal::refresh_overlays();
+   }
 }
 
 pub fn has_targets() -> bool {
@@ -437,8 +523,7 @@ impl ChannelLabel {
             preview,
             name: OnceLock::new(),
          });
-         *slot = Some(label.clone());
-         Self::request(Arc::downgrade(&label));
+         *slot = Self::request(Arc::downgrade(&label)).then(|| label.clone());
          label
       });
       label.name.get().cloned().unwrap_or_else(|| {
@@ -451,40 +536,57 @@ impl ChannelLabel {
       })
    }
 
-   fn request(label: Weak<Self>) {
+   fn request(label: Weak<Self>) -> bool {
       use std::sync::mpsc;
-      static WORKER: OnceLock<Option<mpsc::Sender<Weak<ChannelLabel>>>> = OnceLock::new();
-      let worker = WORKER.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<Weak<Self>>();
-         std::thread::Builder::new()
-            .name("voice-label".to_owned())
-            .spawn(move || {
-               for pending in rx {
-                  let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade())
-                  else {
-                     continue;
-                  };
-                  if let Some(name) = channel_name(&card)
-                     && let Some(active) = pending.upgrade()
-                  {
-                     let _ = active.name.set(name);
-                     modal::refresh_overlays();
-                  }
-               }
-            })
-            .map_err(|err| log::warn!("voice label worker: {err}"))
-            .ok()?;
-         Some(tx)
-      });
-      if let Some(tx) = worker {
-         let _ = tx.send(label);
+      static WORKER: OnceLock<mpsc::Sender<Weak<ChannelLabel>>> = OnceLock::new();
+      if let Some(tx) = WORKER.get() {
+         return tx.send(label).is_ok();
+      }
+      let (tx, rx) = mpsc::channel::<Weak<Self>>();
+      if let Err(err) = std::thread::Builder::new()
+         .name("voice-label".to_owned())
+         .spawn(move || {
+            for pending in rx {
+               Self::resolve(&pending);
+            }
+         })
+      {
+         log::warn!("voice label worker: {err}");
+         return false;
+      }
+      WORKER.get_or_init(|| tx).send(label).is_ok()
+   }
+
+   fn resolve(pending: &Weak<Self>) {
+      for delay in [0, 100, 300] {
+         if pending.strong_count() == 0 {
+            return;
+         }
+         if delay != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+         }
+         let Some(card) = pending.upgrade().and_then(|label| label.preview.upgrade()) else {
+            return;
+         };
+         if let Some(name) = channel_name(&card) {
+            if let Some(active) = pending.upgrade() {
+               let _ = active.name.set(name);
+               modal::refresh_overlays();
+            }
+            return;
+         }
       }
    }
 }
 
 fn channel_name(card: &VoicePreview) -> Option<String> {
    use phoenix_runtime::store;
-   let db = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
+   let files = phoenix_runtime::state()?.files_dir();
+   let account = store::front_account(&files)?
+      .parse::<u64>()
+      .ok()?
+      .to_string();
+   let db = files.join("store").join(&account).join("cache.sqlite");
    let guild = format!("{:020}", card.guild.unwrap_or(0));
    let key = format!("{guild}:{:020}", card.channel);
    let rows = store::query(
@@ -495,6 +597,9 @@ fn channel_name(card: &VoicePreview) -> Option<String> {
       &[key, guild],
    )
    .ok()?;
+   if store::front_account(&files).as_ref() != Some(&account) {
+      return None;
+   }
    let name = rows
       .first("channel")?
       .text()?
@@ -655,7 +760,12 @@ pub fn build() -> Option<RawDiv> {
    modal::swallow_presses(&mut card);
    card = gpui::push_div(
       card,
-      gpui::text_line("In Voice Chat", text, 13.0, Some(700.0))?,
+      gpui::text_line(
+         &format!("Voice · {}", preview.source),
+         text,
+         13.0,
+         Some(700.0),
+      )?,
    );
    let mut channel = gpui::text_line(&ChannelLabel::display(&preview), text, 13.0, Some(600.0))?;
    gpui::style_div(&mut channel, |s| {
@@ -714,9 +824,9 @@ mod tests {
       }
    }
 
-   #[test]
-   fn inline_paths_track_only_their_own_row_and_expire_independently_of_the_asset() {
-      let card = std::sync::Arc::new(VoicePreview {
+   fn speaker() -> std::sync::Arc<VoicePreview> {
+      std::sync::Arc::new(VoicePreview {
+         source:       "voice-indicator".to_owned(),
          decorator:    12,
          label:        "General".to_owned(),
          user:         9,
@@ -724,7 +834,27 @@ mod tests {
          channel:      41,
          participants: Vec::new(),
          total:        1,
-      });
+      })
+   }
+
+   #[test]
+   fn dm_hover_opens_without_a_repaint_and_ignores_expired_rows() {
+      let card = speaker();
+      let direct = super::register(&card, super::Row::Direct);
+      super::direct_hover(direct, 7, [10.0, 30.0, 14.0, 14.0]);
+      let open = super::OPEN.take().unwrap();
+      assert_eq!(
+         (open.user, open.decorator, open.row),
+         (9, 12, super::Row::Direct)
+      );
+      drop(card);
+      super::direct_hover(direct, 7, [10.0, 30.0, 14.0, 14.0]);
+      assert!(super::OPEN.get().is_none());
+   }
+
+   #[test]
+   fn inline_paths_track_only_their_own_row_and_expire_independently_of_the_asset() {
+      let card = speaker();
       let marker = super::alias(&card, super::Row::Member, "speaker").unwrap();
       let key = super::register(&card, super::Row::Member);
       let tint = super::alias(&card, super::Row::Message(100), "speaker").unwrap();
@@ -778,6 +908,7 @@ mod tests {
    #[test]
    fn channel_links_preserve_the_call_context() {
       let mut card = VoicePreview {
+         source:       "voice-indicator".to_owned(),
          decorator:    12,
          label:        "General".to_owned(),
          user:         8,

@@ -361,7 +361,8 @@ interface ui {
    resource mounted;
 
    /// During a member-name or author-name render, make the icon tooltip a desktop voice preview.
-   /// Both server and DM rows need SVG paint and pointer dispatch support.
+   /// Requires the gateway permission for host-side channel name lookup.
+   /// DM rows can use native mouse listeners. Static rows need SVG paint support.
    /// Pass the channel link label and up to four user IDs
    /// with Discord avatar hashes, and the total including participants omitted.
    voice-preview: func(guild: option<snowflake>, channel: snowflake, label: string,

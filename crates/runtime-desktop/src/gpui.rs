@@ -3029,6 +3029,10 @@ fn inline_row_weighted(
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut anchored = false;
          let mut icons = b.h_row_gap(zoomed(2.0), false);
+         // A retained DM row may never repaint its SVG during a hover.
+         if piece.icons.len() == 1 && let Some(voice) = &piece.voice {
+            anchored = crate::voice_preview::attach(&mut icons, voice);
+         }
          for (glyph, icon) in piece.icons.iter().enumerate() {
             let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
             let image = icon
@@ -3038,7 +3042,12 @@ fn inline_row_weighted(
             let (mut element, marked) = render_icon(
                image,
                glyph,
-               || crate::voice_preview::GPUI.path(piece.voice.as_ref()?, None, icon.path()),
+               || {
+                  if anchored {
+                     return None;
+                  }
+                  crate::voice_preview::GPUI.path(piece.voice.as_ref()?, None, icon.path())
+               },
                |marker| {
                   if icon.frames.len() > 1 {
                      DREW_ANIMATED.set(true);
