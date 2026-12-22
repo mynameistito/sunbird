@@ -641,8 +641,8 @@ fn node_icons(item: RenderedAccessory, message: Option<u64>) -> impl Iterator<It
          .voice
          .as_ref()
          .filter(|_| index == 0)
-         .and_then(|voice| crate::voice_preview::path(voice, message, path));
-      let path = alias.map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned);
+         .and_then(|voice| crate::voice_preview::NODE.path(voice, message, path));
+      let path = alias.unwrap_or(std::borrow::Cow::Borrowed(path));
       (path, icon.color)
    })
 }
@@ -682,6 +682,7 @@ fn append_icons(
       // returns the node's handle, which may be a fresh clone.
       unsafe {
          svg_new(leaf, path.as_ptr(), path.len(), size);
+         crate::voice_preview::NODE.check(&path, leaf.addr(), LEAF_WORDS * 8);
          if let Some(argb) = color {
             leaf.add(svg_color).cast::<u32>().write_unaligned(1);
             leaf

@@ -2101,6 +2101,11 @@ impl App {
       .unwrap();
    }
 
+   /// Simulate a transient SQLite error on the next store query.
+   pub fn fail_next_query(&self) {
+      RECORDER.fail_next_query();
+   }
+
    /// Enables the plugin with two arrivals, one just before its first cache
    /// read and one while the result is still outstanding.
    ///

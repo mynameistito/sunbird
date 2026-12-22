@@ -2951,6 +2951,7 @@ fn svg_icon(
       (svg.new)(&raw mut fresh, b.sym.caller_loc);
       (svg.path)(&raw mut icon, &raw mut fresh, path.as_ptr(), path.len());
    }
+   crate::voice_preview::GPUI.check(path, icon.as_mut_ptr().addr(), layout::SVG_CAP);
    // SAFETY: the `Svg`'s boxed `StyleRefinement`, at the decoded offset.
    let style = unsafe {
       icon
@@ -3012,7 +3013,7 @@ fn inline_row_weighted(
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let marker = piece.voice.as_ref().and_then(|voice| {
-            crate::voice_preview::path(voice, None, piece.icons.first()?.path())
+            crate::voice_preview::GPUI.path(voice, None, piece.icons.first()?.path())
          });
          let mut icons = b.h_row_gap(zoomed(2.0), false);
          for (glyph, icon) in piece.icons.iter().enumerate() {

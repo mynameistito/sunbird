@@ -18,7 +18,10 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
-   host::running_on,
+   host::{
+      running_on,
+      sleep,
+   },
    json::{
       Kind,
       Value,
@@ -370,7 +373,24 @@ async fn refresh() {
           json_extract(CAST(v AS TEXT), '$.name'), NULL FROM channels WHERE k IN ({channels}) OR \
           k IN ({keys})"
       );
-      let Ok(rows) = sql(query, Vec::new()).await else {
+      // Retry transient store failures even if no other voice event arrives.
+      // Stop early when every requested id left or has a newer lookup.
+      let mut result = sql(query.clone(), Vec::new()).await;
+      for delay in [100, 400] {
+         if result.is_ok() {
+            break;
+         }
+         sleep(delay).await;
+         if !STATE.with_borrow(|state| {
+            batch
+               .iter()
+               .any(|(id, _)| state.latest.get(id) == Some(&generation))
+         }) {
+            break;
+         }
+         result = sql(query.clone(), Vec::new()).await;
+      }
+      let Ok(rows) = result else {
          continue;
       };
       STATE.with_borrow_mut(|state| {
@@ -419,7 +439,7 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.3",
+   version: "0.3.4",
    min_sunbird: "2026.12.22.0249",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,

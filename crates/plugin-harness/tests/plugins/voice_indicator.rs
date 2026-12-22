@@ -181,6 +181,23 @@ scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
    );
 });
 
+scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let user = app.user();
+   user.display_name("Alex");
+   app.fail_next_query();
+   app.change(Change::Voice {
+      user:    user.id(),
+      channel: Some(500),
+   });
+   app.wait_until("voice participant name after retry", |app| {
+      beside(app, Decoration::MemberName, user.id())
+         == ["\u{1F50A}\nIn Voice Chat\nPrivate call\nAlex"]
+   });
+});
+
 scenario!(updates_the_roster_when_someone_moves, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;

@@ -11,6 +11,7 @@ use std::{
    ffi::c_void,
    sync::{
       Arc,
+      OnceLock,
       Weak,
       atomic::{
          AtomicU64,
@@ -120,15 +121,57 @@ pub fn asset(path: &str) -> Option<&'static str> {
    ASSETS.read().ok()?.get(slot).copied()
 }
 
-pub fn path(
-   preview: &Arc<VoicePreview>,
-   message: Option<u64>,
-   original: &'static str,
-) -> Option<String> {
-   if !wanted() {
-      return None;
+// Test the two native builders independently. The first alias lives for
+// the process lifetime. Only pass temporary strings once the builder has
+// demonstrably copied the entire alias into an inline SmolStr.
+pub struct Paths {
+   probe:  OnceLock<String>,
+   inline: OnceLock<bool>,
+}
+
+pub static NODE: Paths = Paths::new();
+pub static GPUI: Paths = Paths::new();
+
+impl Paths {
+   const fn new() -> Self {
+      Self {
+         probe:  OnceLock::new(),
+         inline: OnceLock::new(),
+      }
    }
-   alias(preview, message.map_or(Row::Member, Row::Message), original)
+
+   pub fn path(
+      &'static self,
+      preview: &Arc<VoicePreview>,
+      message: Option<u64>,
+      original: &'static str,
+   ) -> Option<std::borrow::Cow<'static, str>> {
+      if !wanted() || self.inline.get() == Some(&false) {
+         return None;
+      }
+      let path = alias(preview, message.map_or(Row::Member, Row::Message), original)?;
+      if self.inline.get() == Some(&true) {
+         return Some(std::borrow::Cow::Owned(path));
+      }
+      self.probe.set(path).ok()?;
+      Some(std::borrow::Cow::Borrowed(self.probe.get()?))
+   }
+
+   pub fn check(&self, path: &str, address: usize, size: usize) {
+      use crate::os::{
+         DesktopOs,
+         Os,
+      };
+      if self.inline.get().is_some() || self.probe.get().is_none_or(|probe| probe != path) {
+         return;
+      }
+      let copied = Os::read_memory(address, size).is_some_and(|bytes| {
+         bytes
+            .windows(24)
+            .any(|s| s[0] == 23 && &s[1..] == path.as_bytes())
+      });
+      let _ = self.inline.set(copied);
+   }
 }
 
 fn alias(preview: &Arc<VoicePreview>, row: Row, original: &'static str) -> Option<String> {
@@ -484,6 +527,20 @@ mod tests {
       avatar,
       link,
    };
+
+   #[test]
+   fn temporary_paths_require_an_inline_copy() {
+      let alias = "sv/00010000000000000001";
+      for copied in [false, true] {
+         let builder = super::Paths::new();
+         builder.probe.set(alias.to_owned()).unwrap();
+         let mut buffer = [0u8; 64];
+         buffer[8] = if copied { 23 } else { 24 };
+         buffer[9..32].copy_from_slice(alias.as_bytes());
+         builder.check(alias, buffer.as_ptr().addr(), buffer.len());
+         assert_eq!(builder.inline.get(), Some(&copied));
+      }
+   }
 
    #[test]
    fn inline_paths_track_only_their_own_row_and_expire_independently_of_the_asset() {

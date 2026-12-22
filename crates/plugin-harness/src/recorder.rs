@@ -100,6 +100,7 @@ pub const ACCOUNT: u64 = 1;
 type Delivery = Box<dyn FnOnce() + Send>;
 
 struct State {
+   fail_query: bool,
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
    drawn:    Option<(u64, Arc<str>)>,
@@ -285,6 +286,7 @@ impl Recorder {
          self.0.lock().unwrap_or_else(PoisonError::into_inner);
       run(state.get_or_insert_with(|| {
          State {
+            fail_query: false,
             query:    None,
             answer:   None,
             drawn:    None,
@@ -331,6 +333,10 @@ impl Recorder {
    /// Answers as `host`'s client from here on, refusing the calls it lacks.
    pub fn run_as(&self, host: Host) {
       self.with(|state| state.host = host);
+   }
+
+   pub fn fail_next_query(&self) {
+      self.with(|state| state.fail_query = true);
    }
 
    pub fn on_query(&self, deliveries: [Delivery; 2]) {
@@ -613,6 +619,9 @@ impl Platform for Recorder {
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
+      if self.with(|state| std::mem::take(&mut state.fail_query)) {
+         return Err(StoreError::Sql { message: "database is busy".to_owned() });
+      }
       let after = if sql.contains("FROM messages") {
          self
             .with(|state| state.query.take())
