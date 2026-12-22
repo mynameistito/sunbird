@@ -708,6 +708,7 @@ pub struct Panel {
 /// A gateway event delivered by the harness.
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
+   VoiceStateUpdate,
    Ready,
    ReadySupplemental,
    MessageCreate,
@@ -718,6 +719,7 @@ pub enum Event {
 impl Event {
    const fn name(self) -> &'static str {
       match self {
+         Self::VoiceStateUpdate => "VOICE_STATE_UPDATE",
          Self::Ready => "READY",
          Self::ReadySupplemental => "READY_SUPPLEMENTAL",
          Self::MessageCreate => "MESSAGE_CREATE",
@@ -2146,6 +2148,16 @@ impl App {
          "the Discord build has no {}",
          event.name()
       );
+   }
+
+   /// Delivers an event on the stand-in's second gateway store.
+   ///
+   /// # Panics
+   ///
+   /// When the event is absent or the plugin fails to settle.
+   pub fn other_gateway_json(&self, event: Event, json: &str) {
+      let frame = format!(r#"{{"other":true,"t":{:?},"d":{json}}}"#, event.name());
+      assert!(self.session.receive(&frame).expect("the plugin settles"));
    }
 
    /// Delivers `change` from the gateway.

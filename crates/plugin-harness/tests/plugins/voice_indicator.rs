@@ -2,6 +2,7 @@ use phoenix_runtime::{Decoration, Rendered};
 use plugin_harness::{
    App,
    Change,
+   Event,
    Host,
    scenario,
 };
@@ -181,6 +182,37 @@ scenario!(refreshes_other_channels_when_the_server_is_renamed, |app| {
    );
 });
 
+scenario!(ignores_background_voice_and_delayed_switches, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let user = app.user().id();
+   app.accounts(1, true);
+   app.change(Change::Voice {
+      user,
+      channel: Some(499),
+   });
+   assert_eq!(app.decorations(Decoration::MemberName, user), [] as [Rendered; 0]);
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"1"}}"#);
+   app.other_gateway_json(Event::Ready, r#"{"user":{"id":"42"}}"#);
+   app.change(Change::Voice {
+      user,
+      channel: Some(500),
+   });
+   app.other_gateway_json(Event::VoiceStateUpdate, &format!(
+      r#"{{"user_id":"{user}","channel_id":"999"}}"#
+   ));
+   let channel = || app.decorations(Decoration::MemberName, user)[0].voice.as_ref().unwrap().channel;
+   assert_eq!(channel(), 500);
+   phoenix_runtime::wasm::host().unwrap().account_switched(42);
+   assert_eq!(channel(), 500);
+   app.accounts(42, true);
+   app.other_gateway_json(Event::VoiceStateUpdate, &format!(
+      r#"{{"user_id":"{user}","channel_id":"999"}}"#
+   ));
+   assert_eq!(channel(), 999);
+});
+
 scenario!(drops_old_calls_before_drawing_after_an_account_switch, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
@@ -201,6 +233,7 @@ scenario!(drops_old_calls_before_drawing_after_an_account_switch, |app| {
       assert_eq!(app.decorations(spot, user), [] as [Rendered; 0]);
    }
 
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"777"}}"#);
    // The first event for the new account must survive the reset, without
    // bringing along anyone else from the previous account's call.
    app.change(Change::Voice {
@@ -225,6 +258,7 @@ scenario!(does_not_enrich_from_another_accounts_cache, |app| {
    let user = app.user();
    user.display_name("Other account");
    app.accounts(777, true);
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"777"}}"#);
    app.change(Change::Voice {
       user: user.id(),
       channel: Some(500),
@@ -241,7 +275,10 @@ scenario!(retries_a_busy_cache_without_another_voice_event, |app| {
    }
    let user = app.user();
    user.display_name("Alex");
-   app.fail_next_query();
+   // Exhaust the immediate attempts. The next draw must requeue the lookup.
+   for _ in 0..4 {
+      app.fail_next_query();
+   }
    app.change(Change::Voice {
       user:    user.id(),
       channel: Some(500),

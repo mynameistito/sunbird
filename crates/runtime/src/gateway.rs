@@ -148,7 +148,40 @@ const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
 
 /// Store addresses never cross the plugin boundary. Desktop keeps its clients
 /// alive, so an index stays valid for the lifetime of the process.
-static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static STORES: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+
+/// Only the registry handler supplies a store. A session-level READY
+/// without one must never be guessed to belong to the foreground client.
+fn identify_store(store: usize, json: &str) {
+   #[derive(serde::Deserialize)]
+   struct Ready {
+      user: User,
+   }
+   #[derive(serde::Deserialize)]
+   struct User {
+      id: serde_json::Value,
+   }
+   let user = serde_json::from_str::<Ready>(json).ok().and_then(|ready| {
+      ready.user.id.as_u64().or_else(|| ready.user.id.as_str()?.parse().ok())
+   });
+   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(entry) = stores.iter_mut().find(|entry| entry.0 == store) {
+      entry.1 = user;
+   } else {
+      stores.push((store, user));
+   }
+}
+
+pub(crate) fn foreground_account(store: Option<usize>) -> Option<u64> {
+   let front = crate::account::current_user()?;
+   if let Some(address) = store {
+      let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some((_, owner)) = stores.iter().find(|entry| entry.0 == address && entry.1.is_some()) {
+         return (*owner == Some(front)).then_some(front);
+      }
+   }
+   crate::platform()?.only_account(front).then_some(front)
+}
 
 pub(crate) fn handling_store() -> Option<usize> {
    Some(HANDLING.get()?.store.addr())
@@ -156,10 +189,10 @@ pub(crate) fn handling_store() -> Option<usize> {
 
 pub(crate) fn store_id(store: usize) -> u64 {
    let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(at) = stores.iter().position(|&known| known == store) {
+   if let Some(at) = stores.iter().position(|&(known, _)| known == store) {
       return at as u64;
    }
-   stores.push(store);
+   stores.push((store, None));
    (stores.len() - 1) as u64
 }
 
@@ -1133,6 +1166,7 @@ unsafe fn run_detour(
    }
    trace(name, data());
    match (name, data()) {
+      ("READY", Some(json)) => identify_store(store.addr(), json),
       ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
       _ => {},

@@ -959,6 +959,10 @@ pub struct Payload {
 }
 
 impl gateway::HostPayload for Guest {
+   fn foreground_account(&mut self, payload: Resource<Payload>) -> Option<u64> {
+      crate::gateway::foreground_account(self.table.get(&payload).ok()?.store)
+   }
+
    fn event(&mut self, payload: Resource<Payload>) -> String {
       self
          .table

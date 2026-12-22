@@ -20,6 +20,8 @@ use sunbird::plugin::{
    },
    host::{
       current_user,
+      defer,
+      now,
       running_on,
       sleep,
    },
@@ -81,6 +83,7 @@ enum Hook {
    CallDelete,
    MemberList,
    MessageHeaders,
+   Retry,
 }
 
 const RED: u32 = 0xFFF2_3F43;
@@ -123,6 +126,7 @@ struct State {
    names:      HashMap<u64, String>,
    changed:    HashSet<u64>,
    account:    Option<u64>,
+   retry_at:   Option<u64>,
    generation: u64,
    latest:     HashMap<u64, u64>,
    desktop:    bool,
@@ -146,6 +150,7 @@ impl State {
          self.avatars.clear();
          self.latest.clear();
          self.calls.clear();
+         self.retry_at = None;
          self.changed.clear();
          self.invalidate(None);
       }
@@ -343,6 +348,7 @@ async fn refresh() {
       return;
    };
    let (mut changed, requested, generation) = STATE.with_borrow_mut(|state| {
+      state.retry_at = None;
       let changed = std::mem::take(&mut state.changed);
       if changed.is_empty() {
          return (changed, Vec::new(), state.generation);
@@ -398,7 +404,7 @@ async fn refresh() {
       // Retry transient store failures even if no other voice event arrives.
       // Stop early when every requested id left or has a newer lookup.
       let mut result = sql_front(account, query.clone(), Vec::new()).await;
-      for delay in [100, 400] {
+      for delay in [100, 400, 1000] {
          if result.is_ok() {
             break;
          }
@@ -416,6 +422,14 @@ async fn refresh() {
          return;
       }
       let Ok(rows) = result else {
+         // Keep failed work for the next draw or voice event. A permanently
+         // unavailable cache must not keep a plugin task alive indefinitely.
+         STATE.with_borrow_mut(|state| {
+            if batch.iter().any(|(id, _)| state.latest.get(id) == Some(&generation)) {
+               state.changed.extend(changed.iter().copied());
+               state.retry_at = Some(now().saturating_add(5000));
+            }
+         });
          continue;
       };
       STATE.with_borrow_mut(|state| {
@@ -464,8 +478,8 @@ struct VoiceIndicator;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
-   version: "0.3.6",
-   min_sunbird: "2026.12.22.0508",
+   version: "0.3.7",
+   min_sunbird: "2026.12.22.0547",
    author: "Renan Giuliasse, amaanq",
    tags: Hook,
    settings: Options,
@@ -509,20 +523,21 @@ impl Plugin for VoiceIndicator {
    }
 
    async fn account_switched(user: u64) {
-      STATE.with_borrow_mut(|state| state.select_account(Some(user)));
+      if current_user() == Some(user) {
+         STATE.with_borrow_mut(|state| state.select_account(Some(user)));
+      }
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
+      if STATE.with_borrow(|state| state.desktop) {
+         let Some(account) = payload.foreground_account() else {
+            return;
+         };
+         // The first event can beat the switch notification.
+         STATE.with_borrow_mut(|state| state.select_account(Some(account)));
+      }
       let json = payload.json();
       STATE.with_borrow_mut(|state| {
-         // The first event can beat the switch notification. Reset before
-         // reading it so the new account keeps its first voice update.
-         if state.desktop {
-            state.select_account(current_user());
-            if state.account.is_none() {
-               return;
-            }
-         }
          match tag {
             Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => state.read(&json, None),
             Hook::Supplemental => {
@@ -569,6 +584,14 @@ impl Plugin for VoiceIndicator {
       refresh().await;
    }
 
+   async fn deferred(tag: Hook, account: u64) {
+      if tag == Hook::Retry && current_user() == Some(account)
+         && STATE.with_borrow(|state| state.account == Some(account))
+      {
+         refresh().await;
+      }
+   }
+
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let (call, tooltip) = STATE.with_borrow_mut(|state| {
          let call = *state.calls.get(&id)?;
@@ -578,6 +601,12 @@ impl Plugin for VoiceIndicator {
             if state.account != account {
                state.select_account(account);
                return None;
+            }
+            if let Some(user) = account
+               && state.retry_at.is_some_and(|at| now() >= at)
+            {
+               state.retry_at = None;
+               defer(Hook::Retry.into(), user);
             }
          }
          let tooltip = state
