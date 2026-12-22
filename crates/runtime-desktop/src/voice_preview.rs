@@ -458,6 +458,21 @@ fn link(card: &VoicePreview) -> String {
    format!("discord://-/channels/{guild}/{}", card.channel)
 }
 
+type Opener = fn(&str) -> Result<(), crate::UiRefusal>;
+
+// Only a voice card prefers the current client for channel links. If
+// Windows cannot launch it, try the registered handler with the same URL.
+fn open_channel(
+   url: &str,
+   current: Option<Opener>,
+   registered: impl FnOnce(&str) -> Result<(), crate::UiRefusal>,
+) -> Result<(), crate::UiRefusal> {
+   if current.is_some_and(|open| open(url).is_ok()) {
+      return Ok(());
+   }
+   registered(url)
+}
+
 unsafe fn on_press(
    data: *const u8,
    event: *mut u8,
@@ -484,7 +499,15 @@ unsafe fn on_press(
       let url = link(&preview);
       // SAFETY: this callback runs during the live App's input dispatch.
       unsafe { modal::stop_propagation(app) };
-      std::thread::spawn(move || crate::open_url(&url));
+      std::thread::spawn(move || {
+         #[cfg(windows)]
+         let current: Option<Opener> = Some(crate::open_in_phoenix);
+         #[cfg(not(windows))]
+         let current = None;
+         if open_channel(&url, current, crate::open_url).is_err() {
+            phoenix_ui_desktop::toast("Could not open the voice channel.");
+         }
+      });
    });
 }
 
@@ -674,6 +697,22 @@ mod tests {
       assert_eq!(link(&card), "discord://-/channels/@me/41");
       super::close();
       assert!(!super::Destination::accepts(dm, &card));
+   }
+
+   #[test]
+   fn a_failed_launch_falls_back_to_the_same_channel_once() {
+      let url = "discord://-/channels/@me/41";
+      let failed = |_: &str| Err(crate::UiRefusal::Failed);
+      assert!(super::open_channel(url, Some(|_| Ok(())), |_| panic!("opened twice")).is_ok());
+      assert!(
+         super::open_channel(url, Some(failed), |target| {
+            assert_eq!(target, url);
+            Ok(())
+         })
+         .is_ok()
+      );
+      assert!(super::open_channel(url, Some(failed), failed).is_err());
+      assert!(super::open_channel(url, None, failed).is_err());
    }
 
    #[test]
