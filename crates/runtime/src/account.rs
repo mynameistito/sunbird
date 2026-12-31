@@ -152,6 +152,16 @@ fn front_account() -> FrontAccount {
    crate::platform().map_or(FrontAccount::NotReady, Platform::front_account)
 }
 
+/// The account identified by the live platform. Cached actions must not
+/// fall back to a different account's most recently written database.
+#[must_use]
+pub fn foreground_user() -> Option<u64> {
+   match front_account() {
+      FrontAccount::User(id) => Some(id),
+      FrontAccount::NotReady | FrontAccount::Untracked => None,
+   }
+}
+
 /// The signed-in user plugins see: the account in front where the platform
 /// names it, else the user of the store Phoenix shows. It reads only what
 /// Sunbird holds, so plugins may ask from any hook.

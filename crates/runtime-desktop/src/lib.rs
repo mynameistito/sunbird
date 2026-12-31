@@ -163,6 +163,7 @@ mod channel;
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
+mod voice_preview;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod voice;
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -2471,6 +2472,9 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::ChannelEnd => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
+            if matches!(decoration, Decoration::MemberName | Decoration::AuthorName) {
+               voice_preview::invalidate(id);
+            }
          }
       },
    }

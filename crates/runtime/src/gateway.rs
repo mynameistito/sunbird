@@ -148,7 +148,70 @@ const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
 
 /// Store addresses never cross the plugin boundary. Desktop keeps its clients
 /// alive, so an index stays valid for the lifetime of the process.
-static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static STORES: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+
+/// Only the registry handler supplies a store. A session-level READY
+/// without one must never be guessed to belong to the foreground client.
+fn identify_store(store: usize, json: &str) {
+   #[derive(serde::Deserialize)]
+   struct Ready {
+      user: User,
+   }
+   #[derive(serde::Deserialize)]
+   struct User {
+      id: serde_json::Value,
+   }
+   let user = serde_json::from_str::<Ready>(json).ok().and_then(|ready| {
+      ready.user.id.as_u64().or_else(|| ready.user.id.as_str()?.parse().ok())
+   });
+   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(entry) = stores.iter_mut().find(|entry| entry.0 == store) {
+      entry.1 = user;
+   } else {
+      stores.push((store, user));
+   }
+}
+
+/// Snapshot registry ownership before queuing a plugin callback. A later
+/// READY must not lend its account to an earlier event.
+fn store_owner(store: Option<usize>) -> Option<u64> {
+   let address = store?;
+   let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   stores.iter().find(|entry| entry.0 == address)?.1
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+   Owner(u64),
+   Foreground(Option<u64>),
+}
+
+impl Source {
+   pub fn capture(store: Option<usize>) -> Self {
+      if let Some(owner) = store_owner(store) {
+         return Self::Owner(owner);
+      }
+      // A session with up-to-date settings may skip the registry's READY.
+      let front = crate::account::foreground_user();
+      if let (Some(store), Some(user), Some(platform)) = (store, front, crate::platform())
+         && platform.account_store(user) == Some(store)
+      {
+         return Self::Owner(user);
+      }
+      Self::Foreground(front)
+   }
+
+   pub fn account(self, store: Option<usize>) -> Option<u64> {
+      match self {
+         Self::Owner(user) => Some(user),
+         // A later READY or switch cannot identify an earlier event.
+         Self::Foreground(Some(user)) if store_owner(store).is_none()
+            && crate::account::foreground_user() == Some(user)
+            && crate::platform()?.only_account(user) => Some(user),
+         Self::Foreground(_) => None,
+      }
+   }
+}
 
 pub(crate) fn handling_store() -> Option<usize> {
    Some(HANDLING.get()?.store.addr())
@@ -156,10 +219,10 @@ pub(crate) fn handling_store() -> Option<usize> {
 
 pub(crate) fn store_id(store: usize) -> u64 {
    let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(at) = stores.iter().position(|&known| known == store) {
+   if let Some(at) = stores.iter().position(|&(known, _)| known == store) {
       return at as u64;
    }
-   stores.push(store);
+   stores.push((store, None));
    (stores.len() - 1) as u64
 }
 
@@ -1149,6 +1212,7 @@ unsafe fn run_detour(
    }
    trace(name, data());
    match (name, data()) {
+      ("READY", Some(json)) => identify_store(store.addr(), json),
       ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
       _ => {},
@@ -1307,6 +1371,18 @@ mod tests {
       assert_eq!(rx.try_recv(), Ok(None));
       running.finish(true);
       assert_eq!(rx.try_recv(), Ok(Some(Applied::Ran)));
+   }
+
+   #[test]
+   fn queued_events_keep_their_original_store_owner() {
+      let address = usize::MAX;
+      let store = Some(address);
+      super::identify_store(address, r#"{"user":{"id":"1"}}"#);
+      let source = super::Source::capture(store);
+      super::identify_store(address, r#"{"user":{"id":"42"}}"#);
+      assert_eq!(source.account(store), Some(1));
+      assert_eq!(super::Source::Foreground(Some(1)).account(store), None);
+      assert_eq!(super::store_owner(store), Some(42));
    }
 
    #[test]

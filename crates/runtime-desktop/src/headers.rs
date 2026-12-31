@@ -768,6 +768,21 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    drawn
 }
 
+type NodeIcon = (std::borrow::Cow<'static, str>, Option<u32>);
+
+fn node_icons(item: RenderedAccessory, row: NameRow) -> impl Iterator<Item = NodeIcon> {
+   item.icons.into_iter().enumerate().map(move |(index, icon)| {
+      let path = icon.path();
+      let alias = item
+         .voice
+         .as_ref()
+         .filter(|_| index == 0)
+         .and_then(|voice| crate::voice_preview::NODE.path(voice, row, path));
+      let path = alias.unwrap_or(std::borrow::Cow::Borrowed(path));
+      (path, icon.color)
+   })
+}
+
 /// The message at `frame`, and what the header decorations drew for its
 /// author, queueing what is unknown.
 fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> (u64, Vec<RenderedAccessory>) {
@@ -785,7 +800,7 @@ fn append_icons(
    nodes: &Nodes,
    node: *mut c_void,
    size: f32,
-   icons: Vec<crate::gpui::Icon>,
+   icons: impl Iterator<Item = NodeIcon>,
    fill: Option<[f32; 4]>,
 ) -> *mut c_void {
    // SAFETY: the same live builder and node handles as in `append_text`.
@@ -803,15 +818,15 @@ fn append_icons(
       })
    };
    let mut parent = holder.unwrap_or(node);
-   for icon in icons {
-      let path = icon.path();
+   for (path, color) in icons {
       let mut leaf = [0u64; LEAF_WORDS];
       let leaf = leaf.as_mut_ptr().cast::<u8>();
       // SAFETY: the layout fits LEAF_WORDS. Discord copies the path and moves
       // the leaf into the live parent, returning its replacement handle.
       unsafe {
          (nodes.svg_new)(leaf, path.as_ptr(), path.len(), size);
-         if let Some(argb) = icon.color {
+         crate::voice_preview::NODE.check(&path, leaf.addr(), LEAF_WORDS * 8);
+         if let Some(argb) = color {
             leaf.add(nodes.svg_color).cast::<u32>().write_unaligned(1);
             leaf
                .add(nodes.svg_color + 4)
@@ -1020,7 +1035,7 @@ fn append_drawn(
          _ => {
             after_text = false;
             after_icons = !item.icons.is_empty();
-            append_icons(nodes, node, icon_size, item.icons, fill)
+            append_icons(nodes, node, icon_size, node_icons(item, row), fill)
          },
       };
       if node.is_null() {

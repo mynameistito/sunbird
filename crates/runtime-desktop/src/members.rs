@@ -218,16 +218,7 @@ impl Decorations {
 
    /// Stores what the decorations drew for `user_id` (a channel id for
    /// [`Place::Channels`]) and repaints when it changed.
-   pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
-      if self.store_js(user_id, items) {
-         self.place.redraw();
-      }
-   }
-
-   /// Caches what JS plugins drew for `user_id`, as `Partial` for the worker
-   /// to add wasm decorations to while any are active. Tells whether the
-   /// entry changed.
-   fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
+   pub fn set_rendered(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) {
       items.sort_by_key(|a| a.priority);
       let wasm_after = self.wasm_active();
       let entry = if wasm_after {
@@ -243,7 +234,9 @@ impl Decorations {
       if wasm_after {
          let _ = self.ensure_worker().send(user_id);
       }
-      changed
+      if changed {
+         self.place.redraw();
+      }
    }
 
    fn ensure_worker(&'static self) -> &'static mpsc::Sender<u64> {
@@ -300,6 +293,9 @@ impl Decorations {
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
+                     if published && matches!(self.place, Place::Members | Place::Headers) {
+                        crate::voice_preview::invalidate(Some(uid));
+                     }
                      if published && drawn {
                         drawn_since_flush += 1;
                         if drawn_since_flush >= FLUSH_EVERY {
@@ -317,6 +313,59 @@ impl Decorations {
       })
    }
 
+   /// Queue a missing row, then read the decoration and its status under
+   /// one lock. A worker may have finished since lookup returned.
+   pub fn voice(&'static self, user: u64, decorator: u64) -> crate::voice_preview::Snapshot {
+      use crate::voice_preview::Snapshot;
+      let _ = self.lookup(user);
+      let Ok(map) = self.cache.read() else {
+         return Snapshot::Gone;
+      };
+      match map.get(user) {
+         Some(CacheEntry::Ready(items)) => items
+            .iter()
+            .filter_map(|item| item.voice.as_ref())
+            .find(|card| card.decorator == decorator)
+            .map_or(Snapshot::Gone, |card| Snapshot::Ready(card.clone())),
+         Some(CacheEntry::Partial(_) | CacheEntry::Pending) | None => Snapshot::Pending,
+      }
+   }
+
+   fn begin_inline(&self, user: u64) -> Option<u64> {
+      let mut map = self.cache.write().ok()?;
+      if map.contains_key(user) {
+         return None;
+      }
+      map.insert(user, CacheEntry::Pending);
+      map.revision(user)
+   }
+
+   /// An invalidation can arrive while the plugin runs. Neither cache nor
+   /// return a stale icon, even when its replacement is still pending.
+   fn publish_inline(
+      &self,
+      user: u64,
+      revision: u64,
+      items: Vec<RenderedAccessory>,
+      partial: bool,
+   ) -> Option<Vec<RenderedAccessory>> {
+      let entry = if partial {
+         CacheEntry::Partial(items.clone())
+      } else {
+         CacheEntry::Ready(items.clone())
+      };
+      let mut map = self.cache.write().ok()?;
+      if map.revision(user) != Some(revision) || !matches!(map.get(user), Some(CacheEntry::Pending))
+      {
+         return None;
+      }
+      // Advance the revision so a worker already rendering Pending cannot
+      // overwrite this result or append a second copy of the JS decorations.
+      map.insert(user, entry);
+      drop(map);
+      Some(items)
+   }
+
    /// What the decorations drew for `user_id`, queueing them when unknown.
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
       if let Ok(map) = self.cache.read()
@@ -329,16 +378,7 @@ impl Decorations {
             _ => None,
          };
       }
-      let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(user_id) {
-            return false;
-         }
-         map.insert(user_id, CacheEntry::Pending);
-         true
-      });
-      if !queue {
-         return None;
-      }
+      let revision = self.begin_inline(user_id)?;
       let mut items = if self.active.load(Ordering::Relaxed) > 0 {
          let Some(items) = render_now(&self.slow, |engine| {
             crate::js::ui::render_decorations(engine, self.place, user_id)
@@ -350,7 +390,8 @@ impl Decorations {
       } else {
          Vec::new()
       };
-      if self.wasm_active() && !self.slow.load(Ordering::Relaxed) {
+      let mut partial = self.wasm_active();
+      if partial && !self.slow.load(Ordering::Relaxed) {
          let started = std::time::Instant::now();
          let mut wasm_items = Vec::new();
          let mut complete = true;
@@ -375,15 +416,14 @@ impl Decorations {
          }
          if complete {
             items.extend(wasm_items);
-            items.sort_by_key(|a| a.priority);
-            if let Ok(mut map) = self.cache.write() {
-               map.insert(user_id, CacheEntry::Ready(items.clone()));
-            }
-            return (!items.is_empty()).then_some(items);
+            partial = false;
          }
       }
       items.sort_by_key(|a| a.priority);
-      self.store_js(user_id, items.clone());
+      let items = self.publish_inline(user_id, revision, items, partial)?;
+      if partial {
+         let _ = self.ensure_worker().send(user_id);
+      }
       (!items.is_empty()).then_some(items)
    }
 }
@@ -1285,5 +1325,60 @@ mod arm64 {
          decorate(row, user_id, DM_LEAD);
       }
       row
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      CacheEntry,
+      Decorations,
+      Place,
+      RenderedAccessory,
+   };
+
+   #[test]
+   fn an_invalidated_inline_render_cannot_restore_an_old_voice_route() {
+      let rows = Decorations::new(Place::Members);
+      let user = 42;
+      let old = rows.begin_inline(user).unwrap();
+      rows.cache.write().unwrap().remove(user);
+      let current = rows.begin_inline(user).unwrap();
+      let speaker = |channel| {
+         RenderedAccessory {
+            voice: Some(std::sync::Arc::new(phoenix_runtime::VoicePreview {
+               account: 1,
+               source: "voice-indicator".to_owned(),
+               decorator: 1,
+               user,
+               guild: Some(12),
+               channel,
+               participants: Vec::new(),
+               total: 1,
+            })),
+            ..RenderedAccessory::default()
+         }
+      };
+      assert!(
+         rows
+            .publish_inline(user, old, vec![speaker(10)], false)
+            .is_none()
+      );
+      assert!(rows.publish_inline(user, old, Vec::new(), true).is_none());
+      assert!(
+         rows
+            .publish_inline(user, current, vec![speaker(20)], false)
+            .is_some()
+      );
+      assert!(
+         rows
+            .publish_inline(user, old, vec![speaker(10)], false)
+            .is_none()
+      );
+      let channel = match rows.cache.read().unwrap().get(user) {
+         Some(CacheEntry::Ready(items)) => items[0].voice.as_ref().unwrap().channel,
+         _ => panic!("replacement was lost"),
+      };
+      assert_eq!(channel, 20);
    }
 }

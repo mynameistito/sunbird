@@ -538,7 +538,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text) || gradient::wanted()),
       (picture, ending(Target::Image) || graying() || lens),
-      (svg, ending(Target::Icon)),
+      (svg, ending(Target::Icon) || crate::voice_preview::wanted()),
       // The server row turns its markers there.
       // Header icons and the message box measure their bounds here.
       (
@@ -727,7 +727,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     (bool, bool, bool, bool, bool, bool),
+   paints:     (bool, bool, bool, bool, bool, bool, bool),
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -789,6 +789,7 @@ impl Flushed {
          measure_icons(),
          measure_composer(),
          voicing(),
+         crate::voice_preview::wanted(),
       );
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();

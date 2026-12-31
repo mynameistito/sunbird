@@ -363,6 +363,14 @@ interface ui {
    /// Dropping it takes the UI down.
    resource mounted;
 
+   /// During a member-name or author-name render, make the icon tooltip a desktop voice preview.
+   /// Requires the gateway permission for host-side channel name lookup.
+   /// DM rows can use native mouse listeners. Static rows need SVG paint support.
+   /// Desktop resolves the channel and up to eight user IDs in the foreground cache.
+   /// The total includes participants omitted from the list.
+   voice-preview: func(account: snowflake, guild: option<snowflake>, channel: snowflake,
+      participants: list<snowflake>, total: u32) -> bool;
+
    /// Draws through `ui-handler.render` per item, kept until `invalidate`. Dropping it takes its
    /// drawings down.
    resource decorator {

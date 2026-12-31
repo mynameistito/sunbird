@@ -24,6 +24,9 @@ interface gateway {
    resource payload {
       /// The event's dispatch name, like `MESSAGE_CREATE`.
       event: func() -> string;
+      /// Account owning this event, including background clients.
+      /// Unknown sources with parallel clients return none.
+      source-account: func() -> option<snowflake>;
       id: func() -> option<snowflake>;
       channel: func() -> option<snowflake>;
       guild: func() -> option<snowflake>;
